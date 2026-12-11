@@ -10,14 +10,40 @@ You give the script a screenshot and one or more points. The script finds a plac
 
 ![The Seer points at three lines of a checklist](examples/checklist.png)
 
-## Use it as an agent skill
+## Install the skill
 
-The directory `skills/seer-pointer` is an agent skill. Its `SKILL.md` tells an agent how to pick the points, run the script, and check the result.
+The directory `skills/seer-pointer` is an agent skill. Its `SKILL.md` tells an agent how to find the points, run the script, and check the result.
 
 - Claude Code: copy `skills/seer-pointer` to `~/.claude/skills/` (for all projects) or to `.claude/skills/` in a project.
 - [dotagents](https://github.com/getsentry/dotagents): `dotagents add andreiborza/seer-pointer`
 
-Then ask the agent, for example: "Make Seer point at the Refunded status in this screenshot."
+## Tell your agent what to point at
+
+You do not give coordinates. You name the thing in words, and the agent finds the pixels.
+
+**Ask directly**
+
+> Make Seer point at the Refunded status in orders.png.
+
+**Call the skill by name** (Claude Code)
+
+> /seer-pointer orders.png: point at the Refunded status
+
+**Leave the choice to the agent**
+
+> Add Seer to this screenshot.
+
+The agent then picks the 1 to 3 things that matter most for the work in progress, and tells you which ones it picked.
+
+## Use it from your own skills
+
+Your skill or your instructions say what is interesting. The seer-pointer skill does the placement. Add one line to another skill, to `CLAUDE.md`, or to `AGENTS.md`, for example:
+
+> Before you post a screenshot, use the seer-pointer skill to point at what changed.
+
+> When you report a visual defect, use the seer-pointer skill to point at each element that is wrong.
+
+[`examples/calling-skill.md`](examples/calling-skill.md) is a complete small skill that uses the seer-pointer skill in this way.
 
 ## Use it from the command line
 
@@ -61,7 +87,7 @@ Use `--target` and `--keep` more than once for more spots.
 - `skills/seer-pointer/SKILL.md`: the instructions for an agent.
 - `skills/seer-pointer/seer_point.py`: the script.
 - `skills/seer-pointer/assets/parts/`: the parts of the Seer (two bodies, the hands, the arm textures) and `manifest.json` with the wrist and the fingertip of each part.
-- `examples/`: the images on this page.
+- `examples/`: the images on this page, and `calling-skill.md`, an example of a skill that uses this skill.
 
 ## License
 

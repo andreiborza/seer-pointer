@@ -1,6 +1,6 @@
 ---
 name: seer-pointer
-description: Put the Seer mascot on a screenshot so that its hands point at one or more spots. Use when asked to annotate a screenshot with Seer, to make Seer point at something in an image, or to show a reader where to look in a screenshot.
+description: Put the Seer mascot on a screenshot so that its hands point at one or more spots. Use when asked to annotate a screenshot with Seer, to make Seer point at something in an image, or to show a reader where to look in a screenshot. Also use when another skill or instruction refers to the seer-pointer skill.
 ---
 
 # Seer pointer
@@ -9,10 +9,24 @@ The script `seer_point.py` in the directory of this skill draws the Seer mascot 
 
 It needs [uv](https://docs.astral.sh/uv/). The script installs its own dependencies (Pillow, NumPy) on the first run.
 
+## Input
+
+The caller is a person, or another skill or instruction that refers to this skill.
+
+- **An image.** The path of a screenshot (PNG or JPEG).
+- **What to point at, in words.** For example "the Refunded status" or "the two values that changed". The caller does not have to give coordinates: you find them in steps 1 and 2. If the caller gives coordinates or regions, use them.
+- **No target named.** Pick the things in the image that matter most for the request in progress, 1 to 3 of them. Tell the caller which ones you picked.
+
+## Output
+
+- The path of the new image. By default, write a new file next to the input (`<name>-seer.png`). Write over the input only when the caller asks for it.
+- One line for each hand that points: what it points at.
+- If you cannot place the Seer (there is nothing to point at, or there is no room and padding does not help), say so and give back the image with no change.
+
 ## Steps
 
 1. **Look at the image.** Open the screenshot with Read. Find each spot that the reader must see. Use one target for each spot.
-2. **Pick each target.** A target is a point in image pixels (`x,y`, with `0,0` at the top left). Put it just beside the text or the element, on the free side, so the fingertip touches it and covers nothing. For a row in a table, a few pixels after the end of the text is a good point.
+2. **Pick each target.** A target is a point in the pixels of the image file (`x,y`, with `0,0` at the top left). If your view of the image is scaled down, get the size of the file and scale your coordinates up. Put it just beside the text or the element, on the free side, so the fingertip touches it and covers nothing. For a row in a table, a few pixels after the end of the text is a good point.
 3. **Mark the keep regions.** `--keep x0,y0,x1,y1` marks a region that the reader must see: the text or the element at the target. The body and the hands never cover a keep region, and the arms stay off it when they can. Use one `--keep` for each region.
 4. **Run the script.**
 
