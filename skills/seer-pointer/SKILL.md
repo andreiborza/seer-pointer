@@ -27,7 +27,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 
 1. **Look at the image.** Open the screenshot with Read. Find each spot that the reader must see. Use one target for each spot.
 2. **Pick each target.** A target is a point in the pixels of the image file (`x,y`, with `0,0` at the top left). If your view of the image is scaled down, get the size of the file and scale your coordinates up. Put it just beside the text or the element, on the free side, so the fingertip touches it and covers nothing. For a row in a table, a few pixels after the end of the text is a good point.
-3. **Mark the keep regions.** `--keep x0,y0,x1,y1` marks a region that the reader must see: the text or the element at the target. The body and the hands never cover a keep region, and the arms stay off it when they can. Use one `--keep` for each region.
+3. **Mark the keep regions.** `--keep x0,y0,x1,y1` marks a region that the reader must see: the text or the element at the target. The body and the hands never cover a keep region, and the arms stay off it when they can. Use one `--keep` for each region. Also keep the labels that a reader needs to understand the target, for example the header of the column and the name of the row.
 4. **Run the script.**
 
    ```bash
@@ -64,7 +64,8 @@ The caller is a person, or another skill or instruction that refers to this skil
 
 ## When there is no room
 
-- If the image has no free space near the targets, add padding on the side nearest to the targets. About 1.5 times the body width is sufficient.
+- If the image has no free space near the targets, add padding. About 1.5 times the body width is sufficient.
+- The hands point down or to the side. They do not point up by more than 30 degrees. So free space above or beside a target helps most: add the padding at the top, the left, or the right, on the side nearest to the targets. Padding at the bottom helps only when the target is near the bottom edge.
 - If the script stops with a message that there is no room (for a hand, for the body, or for the added hands), add padding or use a larger capture.
 - If the script prints a warning that an arm leaves the image, add padding on that side.
 
@@ -72,6 +73,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 
 - Each fingertip touches its target.
 - No hand and no part of the body covers a keep region.
+- The Seer does not cover a label that the reader needs to understand a target. If it does, add a keep region for that label and run the script again.
 - Each arm is one smooth piece and joins its hand with no visible line.
 - No arm goes across the body.
 - It is clear at once which hands point. The added hands are close to the body on short arms.

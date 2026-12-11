@@ -15,7 +15,7 @@ You give the script a screenshot and one or more points. The script finds a plac
 The directory `skills/seer-pointer` is an agent skill. Its `SKILL.md` tells an agent how to find the points, run the script, and check the result.
 
 - Claude Code: copy `skills/seer-pointer` to `~/.claude/skills/` (for all projects) or to `.claude/skills/` in a project.
-- [dotagents](https://github.com/getsentry/dotagents): `dotagents add andreiborza/seer-pointer`
+- [dotagents](https://github.com/getsentry/dotagents): `npx @sentry/dotagents add andreiborza/seer-pointer` (for all projects) or `npx @sentry/dotagents --project add andreiborza/seer-pointer` (for one project)
 
 ## Tell your agent what to point at
 
