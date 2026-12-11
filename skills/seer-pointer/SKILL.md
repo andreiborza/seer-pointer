@@ -46,7 +46,9 @@ The caller is a person, or another skill or instruction that refers to this skil
 - **Arms.** The Seer always has at least 3 arms.
   - 1 target: the script adds one open hand and one hand with a magnifier.
   - 2 targets: the script adds one hand with a magnifier. When the magnifier has no room, an open hand takes its place.
-  - 3 or more targets: all hands point.
+  - 3 targets: the script adds one hand with a magnifier, when the magnifier has room.
+  - 4 or more targets: all hands point.
+- **Arm shape.** Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
 - **Pose.** The same input gives the same result. `--seed <n>` gives a different pose for the added hands.
 
 ## Options

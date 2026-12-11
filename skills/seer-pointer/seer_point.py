@@ -183,28 +183,28 @@ def count_crossings(a, b, step=4):
     return int(((t >= 0) & (t <= 1) & (u >= 0) & (u <= 1)).sum())
 
 
-def bezier(p0, p1, p2, p3, n=600):
-    t = np.linspace(0, 1, n)[:, None]
-    pts = (1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t**2 * p2 + t**3 * p3
-    der = 3 * (1 - t) ** 2 * (p1 - p0) + 6 * (1 - t) * t * (p2 - p1) + 3 * t**2 * (p3 - p2)
+def hose(points, end_tangent, lead):
+    """One clamped cubic B-spline (a rubber hose) from the first point to the last point.
+
+    The points between them are handles: they pull the curve, but the curve does not go through
+    them. The curve starts toward the first handle and comes into the last point along end_tangent."""
+    last = np.asarray(points[-1], float)
+    ctrl = np.array([np.asarray(q, float) for q in points[:-1]] + [last - end_tangent * lead, last])
+    m, k = len(ctrl), 3
+    knots = np.concatenate([np.zeros(k), np.linspace(0, 1, m - k + 1), np.ones(k)])
+    u = np.linspace(0, 1, 120 * (len(points) - 1))
+    u[-1] = 1 - 1e-9
+    basis = ((knots[:-1][None] <= u[:, None]) & (u[:, None] < knots[1:][None])).astype(float)
+    for d in range(1, k + 1):
+        ld, rd = knots[d:-1] - knots[:-d - 1], knots[d + 1:] - knots[1:-d]
+        left = np.where(ld > 0, (u[:, None] - knots[:-d - 1][None]) / np.where(ld > 0, ld, 1), 0) * basis[:, :-1]
+        right = np.where(rd > 0, (knots[d + 1:][None] - u[:, None]) / np.where(rd > 0, rd, 1), 0) * basis[:, 1:]
+        basis = left + right
+    pts = basis @ ctrl
+    der = np.gradient(pts, axis=0)
     tang = der / np.maximum(np.linalg.norm(der, axis=1, keepdims=True), 1e-9)
     seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
     return pts, tang, np.concatenate([[0], seg.cumsum()])
-
-
-def chain(points, tangents):
-    """Smooth curve through the points, with the given tangent direction at each point."""
-    all_pts, all_tang, all_len, offset = [], [], [], 0.0
-    for a, b, ta, tb in zip(points[:-1], points[1:], tangents[:-1], tangents[1:]):
-        seg = np.linalg.norm(b - a)
-        pts, tang, arclen = bezier(a, a + ta * seg * 0.45, b - tb * seg * 0.45, b, n=120)
-        if all_pts:
-            pts, tang, arclen = pts[1:], tang[1:], arclen[1:]
-        all_pts.append(pts)
-        all_tang.append(tang)
-        all_len.append(arclen + offset)
-        offset += arclen[-1] if len(arclen) else 0
-    return np.concatenate(all_pts), np.concatenate(all_tang), np.concatenate(all_len)
 
 
 def draw_arm(layer, pts, tang, arclen, w0, w1, outline, band_at, shadow, white, white_at):
@@ -350,7 +350,9 @@ def main():
     elif extra_count == 2:
         kinds = list(rng.permutation(['open', 'magnifier']))
     else:
-        kinds = ['magnifier'] * extra_count
+        # With 3 targets the Seer also gets a magnifier, when there is room for it.
+        kinds = ['magnifier'] if extra_count == 1 or len(targets) == 3 else []
+    optional = args.extras == 'auto' and len(targets) == 3
     # Tilt (degrees, fingers or lens up), distance from the body and height, for each hand.
     jitter = [dict(open=(rng.uniform(-6, 14), rng.uniform(0.6, 1.1), rng.uniform(-0.05, 0.18)),
                    magnifier=(rng.uniform(10, 30), rng.uniform(0.55, 0.75), rng.uniform(0.08, 0.22))) for _ in kinds]
@@ -399,7 +401,7 @@ def main():
         for combo in (balanced, [-sd for sd in balanced], [1] * len(kinds), [-1] * len(kinds)):
             if combo not in combos:
                 combos.append(combo)
-        tries = [kinds] + ([['open']] if kinds == ['magnifier'] else [])
+        tries = [kinds] + ([['open']] if kinds == ['magnifier'] and not optional else [])
         found = []
         for swap, kinds_try in enumerate(tries):
             for rank, combo in enumerate(combos):
@@ -425,7 +427,7 @@ def main():
                             break
             if found:
                 break
-        return sorted(found, key=lambda f: f[0])[:4] or None
+        return sorted(found, key=lambda f: f[0])[:4] or ([(body_w * 0.5, [])] if optional else None)
 
     def choose_layout():
         """Pick the body center and one hand angle per target.
@@ -579,31 +581,28 @@ def main():
                 # The arm of a hand with no target turns close under the base, so it stays short.
                 exit_pt = np.array([root[0], bottom + 0.04 * body_h + drop * 0.6])
             side = 1.0 if bend_end[0] >= root[0] else -1.0
-            lean = 1.0 if i >= len(hands) else 0.6
-            # Lean toward the hand's side at once: no straight piece down and no U under the base.
-            exit_tan = unit(down + np.array([side * lean, 0.0]))
             out = drop
             for _ in range(12):
-                pts_list, tan_list = [root, exit_pt], [down, exit_tan]
+                # The arm first goes straight down out of the base (as in the art), then it turns.
+                sink = exit_pt + down * arm_w * (2.0 if i >= len(hands) else 2.6)
+                way = [root, sink]
                 if i < len(hands) and bend_end[1] < bottom - arm_w:
-                    # The hand is beside or above the base: swing out past the body's side and rise
-                    # beside it. Higher hands rise closer to the body, so the arms nest.
+                    # The hand is beside or above the base: turn at the depth of the drop, swing out
+                    # past the body's side and rise beside it. Higher hands rise closer to the body,
+                    # so the arms nest.
                     edge_x = body_right if side > 0 else body_left
-                    swing = np.array([edge_x + side * (arm_w * 1.2 + out), exit_pt[1] - 0.1 * body_h])
-                    pts_list.append(swing)
-                    lean_x = unit(bend_end - swing)[0] * 0.5
-                    tan_list.append(unit(np.array([lean_x if lean_x * side > 0 else 0.0, -1.0])))
-                if i < len(hands):
-                    span = bend_end - pts_list[-1]
-                    reach = np.linalg.norm(span)
-                    if reach > arm_w * 6:
-                        # A long stretch gets a lazy S-bend to one side.
-                        along = span / reach
-                        pts_list.append(pts_list[-1] + span * 0.5 + np.array([-along[1], along[0]]) * min(reach * 0.12, arm_w * 2) * (wobble[i] if wob is None else wob))
-                        tan_list.append(along)
-                pts_list.append(bend_end)
-                tan_list.append(d)
-                pts, tang, arclen = chain(pts_list, tan_list)
+                    way.append(np.array([edge_x + side * (arm_w * 1.2 + out), sink[1]]))
+                span = bend_end - way[-1]
+                reach = np.linalg.norm(span)
+                if i < len(hands) and reach > arm_w * 6:
+                    # A long stretch gets waves: handles that alternate from side to side.
+                    along = span / reach
+                    waves = 1 if reach < arm_w * 10 else 2 if reach < arm_w * 22 else 3
+                    amp = min(reach * 0.12, arm_w * 2) * (1.5 if waves == 1 else 2.2) * (wobble[i] if wob is None else wob)
+                    start = way[-1]
+                    way += [start + span * (j + 1) / (waves + 1) + np.array([-along[1], along[0]]) * amp * (-1) ** j for j in range(waves)]
+                way.append(bend_end)
+                pts, tang, arclen = hose(way, d, min(arm_w * 1.5, np.linalg.norm(way[-1] - way[-2]) * 0.3))
                 # After it is one margin below the base, the arm must stay clear of the body.
                 below = np.nonzero(pts[:, 1] > bottom + clear / 2)[0]
                 rest = pts[below[0]:] if len(below) else pts[:0]
@@ -663,7 +662,7 @@ def main():
             ys = np.clip(cv[:, 1].astype(int), 0, h - 1)
             return int(keep_zone[ys, xs].sum()), float(ui[ys, xs].mean())
 
-        # The S-bend goes to the other side when that keeps the arm off a keep region or off UI.
+        # The waves go to the other side when that keeps the arm off a keep region or off UI.
         for i in range(len(hands)):
             alt = arm_curve(i, roots[perm[i]], drops[i], -wobble[i])
             rest = [curves[j][0] for j in range(n) if j != i]

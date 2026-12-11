@@ -52,7 +52,7 @@ You need [uv](https://docs.astral.sh/uv/). The script installs its own dependenc
 ```bash
 uv run skills/seer-pointer/seer_point.py \
   --in examples/orders-input.png --out orders.png \
-  --target 672,164 --keep 596,150,664,178
+  --target 672,164 --keep 596,150,664,178 --keep 596,66,652,90
 ```
 
 This command makes the first image on this page.
@@ -79,7 +79,8 @@ Use `--target` and `--keep` more than once for more spots.
 
 - The Seer goes to free space first (the page background, or padding), and the arms stay off text. When there is no free space, add padding.
 - When the body is above all its targets, the eye looks down. In all other cases the body looks to the side that has more targets.
-- The Seer always has at least 3 arms. With 1 target, it also holds an open hand and a magnifier. With 2 targets, it also holds a magnifier. With 3 or more targets, all hands point.
+- The Seer always has at least 3 arms. With 1 target, it also holds an open hand and a magnifier. With 2 targets, it also holds a magnifier. With 3 targets, it also holds a magnifier when the magnifier has room. With 4 or more targets, all hands point.
+- Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
 - The same input gives the same result.
 
 ## Files
