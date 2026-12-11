@@ -1,0 +1,738 @@
+# /// script
+# dependencies = ["pillow", "numpy"]
+# ///
+"""Put the Seer mascot on a screenshot and point its hands at targets.
+
+The body goes in free space. Each target gets a hand whose fingertip is on the
+target. A drawn arm (flat pink, black outline) connects each hand to the body.
+Each arm comes out from under the body with a black shadow and a dither.
+
+The Seer has at least 3 arms. With 1 target, the two arms with no target end in one
+open hand and one hand with a magnifier (never in two open hands). With 2 targets,
+the arm with no target ends in a magnifier. With 3 or more targets there are no
+such hands.
+
+The body is body_a (front view, looks down) when it is above all its targets.
+If not, it is body_b, which looks to the side of its targets.
+
+Usage:
+  uv run seer_point.py --in shot.png --out shot-seer.png --target 810,178 [--target X,Y ...]
+      [--keep X0,Y0,X1,Y1 ...] [--seed N] [--body auto|CX,CY] [--body-size PX] [--extras auto|none|open,magnifier]
+      [--pad-left PX] [--pad-right PX] [--pad-top PX] [--pad-bottom PX] [--angle DEG ...]
+"""
+
+import argparse
+import itertools
+import json
+import math
+import os
+import sys
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+PARTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'parts')
+with open(os.path.join(PARTS, 'manifest.json')) as fh:
+    MANIFEST = json.load(fh)
+
+UNIT = 8.0  # px of a part image for each unit of the source art
+PINK = np.array([252.0, 29.0, 200.0])
+ARM_W = 14 * UNIT  # width of an arm with its outline, in part px (as in the art)
+BAND = 4.5 * UNIT  # length of the black shadow where an arm comes out from under the body
+BODY_REF_W = 807.0  # width of body_a; one scale for all parts keeps the proportions of the art
+BODY_SLOTS = 4
+MIN_ARMS = 3
+MIN_OUTLINE = 1.4  # px: at a small size the outlines of the art are made thicker, so they stay visible
+SLOT_SPACING = 0.21  # distance between two arm roots, in body widths (as in the art)
+# Cost of covered UI: the pointing hands, the body, the other hands, the arms (layout), the arms (plan).
+# The values are high, so the Seer goes to free space (padding) first and the arms stay off the UI.
+UI_COST = (1.2, 4.0, 0.8, 1.5, 2.5)
+
+
+def rot(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s], [s, c]])
+
+
+def unit(v):
+    return v / max(np.linalg.norm(v), 1e-6)
+
+
+class Part:
+    """One image of the Seer, with its measured geometry (all in part px)."""
+
+    def __init__(self, name, grow=0):
+        self.name = name
+        self.img = Image.open(os.path.join(PARTS, name + '.png')).convert('RGBA')
+        if grow:
+            # Make each black line thicker by 'grow' px on each side.
+            px = np.array(self.img)
+            dark = (px[..., :3].astype(int).sum(-1) < 150) & (px[..., 3] > 128)
+            wide = np.asarray(Image.fromarray((dark * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * grow + 1))) > 0
+            px[wide] = (0, 0, 0, 255)
+            self.img = Image.fromarray(px)
+        self.px = np.asarray(self.img)
+        self.alpha = self.px[..., 3] > 128
+        man = MANIFEST[name]
+        if 'wrist' in man:
+            self._measure_wrist(man['wrist'])
+        if 'fingertip' in man:
+            self._measure_finger()
+        ys, xs = np.nonzero(self.alpha[::24, ::24])
+        self.cover = np.stack([xs, ys], 1) * 24.0  # points that cover the part
+
+    def _run(self, at, d, perp, delta):
+        """Opaque run through the wrist, on a line parallel to the cut and delta px inside the hand."""
+        ts = np.arange(-160, 160.01, 0.5)
+        q = at - d * delta + perp[None] * ts[:, None]
+        xs, ys = q[:, 0].round().astype(int), q[:, 1].round().astype(int)
+        ok = (xs >= 0) & (ys >= 0) & (xs < self.alpha.shape[1]) & (ys < self.alpha.shape[0])
+        ok[ok] &= self.alpha[ys[ok], xs[ok]]
+        mid = len(ts) // 2
+        lo = hi = mid
+        while lo > 0 and ok[lo - 1]:
+            lo -= 1
+        while hi < len(ts) - 1 and ok[hi + 1]:
+            hi += 1
+        dark = self.px[ys[lo:hi + 1], xs[lo:hi + 1], :3].sum(-1) < 200
+        return ts[lo], ts[hi], dark
+
+    def _measure_wrist(self, w):
+        at, d = np.array(w['at'], float), unit(np.array(w['dir_into_arm'], float))
+        perp = np.array([-d[1], d[0]])
+        t0, t1, dark = self._run(at, d, perp, 3.0)
+        self.wrist = at + perp * (t0 + t1) / 2  # middle of the cut: the arm ends here
+        self.wrist_w = t1 - t0  # width with the outline
+        self.wrist_dir = d  # from the hand into the arm
+        self.wrist_edges = (at + perp * t0, at + perp * t1)
+        n = 0
+        while n < len(dark) and dark[n]:
+            n += 1
+        self.outline = n * 0.5
+
+    def _measure_finger(self):
+        """Tip and direction of the pointing finger, from the alpha channel."""
+        a = self.alpha if self.name.endswith('_left') else self.alpha[:, ::-1]
+        cols = np.arange(15, 80)
+        mids = np.array([(np.nonzero(a[:, x])[0].min() + np.nonzero(a[:, x])[0].max()) / 2 for x in cols])
+        m, b = np.polyfit(cols, mids, 1)
+        p = unit(np.array([-1.0, -m]))
+        ys, xs = np.nonzero(a[:, :120])
+        reach = (np.stack([xs, ys], 1) @ p).max()
+        base = np.array([0.0, b])
+        tip = base + p * (reach - base @ p - 2.0)  # 2 px inside the outline
+        if not self.name.endswith('_left'):
+            tip[0], p[0] = a.shape[1] - 1 - tip[0], -p[0]
+        self.tip, self.point_dir = tip, p
+
+
+def place(layer, src, scale, angle, src_anchor, dst_anchor):
+    """Draw src on layer: scaled and rotated by angle (radians), with src_anchor (part px) on dst_anchor."""
+    w, h = src.size
+    small = src.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
+    anchor = np.array(src_anchor, float) * np.array([small.width / w, small.height / h])
+    c, s = math.cos(-angle), math.sin(-angle)
+    a, b, d, e = c, -s, s, c
+    cx = anchor[0] - a * dst_anchor[0] - b * dst_anchor[1]
+    cy = anchor[1] - d * dst_anchor[0] - e * dst_anchor[1]
+    layer.alpha_composite(small.transform(layer.size, Image.AFFINE, (a, b, cx, d, e, cy), resample=Image.BICUBIC))
+
+
+def parse_point(s):
+    x, y = s.split(',')
+    return np.array([float(x), float(y)])
+
+
+def pad(img, left, right, top, bottom):
+    """Add free space around the image, filled with its most common (background) color."""
+    if not (left or right or top or bottom):
+        return img
+    arr = np.array(img).reshape(-1, 4)
+    colors, counts = np.unique(arr, axis=0, return_counts=True)
+    bg = tuple(int(c) for c in colors[counts.argmax()])
+    out = Image.new('RGBA', (img.width + left + right, img.height + top + bottom), bg)
+    out.paste(img, (left, top))
+    return out
+
+
+def ui_mask(img):
+    """1 where the screenshot shows UI content, 0 on the page background and on pale row backgrounds."""
+    g = np.asarray(img.convert('L'), dtype=float)
+    edges = np.zeros_like(g)
+    edges[:, 1:] += np.abs(np.diff(g, axis=1))
+    edges[1:, :] += np.abs(np.diff(g, axis=0))
+    vals, counts = np.unique(g.astype(int), return_counts=True)
+    bg = vals[counts.argmax()]
+    return ((edges > 12) | (np.abs(g - bg) > 24)).astype(float)
+
+
+def rect_sum(integral, x0, y0, x1, y1):
+    return integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
+
+
+def count_crossings(a, b, step=4):
+    """Number of places where polylines a and b cross."""
+    a, b = a[::step], b[::step]
+    p, r = a[:-1, None], (a[1:] - a[:-1])[:, None]
+    q, sv = b[None, :-1], (b[1:] - b[:-1])[None]
+    cross = r[..., 0] * sv[..., 1] - r[..., 1] * sv[..., 0]
+    qp = q - p
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = (qp[..., 0] * sv[..., 1] - qp[..., 1] * sv[..., 0]) / cross
+        u = (qp[..., 0] * r[..., 1] - qp[..., 1] * r[..., 0]) / cross
+    return int(((t >= 0) & (t <= 1) & (u >= 0) & (u <= 1)).sum())
+
+
+def bezier(p0, p1, p2, p3, n=600):
+    t = np.linspace(0, 1, n)[:, None]
+    pts = (1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t**2 * p2 + t**3 * p3
+    der = 3 * (1 - t) ** 2 * (p1 - p0) + 6 * (1 - t) * t * (p2 - p1) + 3 * t**2 * (p3 - p2)
+    tang = der / np.maximum(np.linalg.norm(der, axis=1, keepdims=True), 1e-9)
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    return pts, tang, np.concatenate([[0], seg.cumsum()])
+
+
+def chain(points, tangents):
+    """Smooth curve through the points, with the given tangent direction at each point."""
+    all_pts, all_tang, all_len, offset = [], [], [], 0.0
+    for a, b, ta, tb in zip(points[:-1], points[1:], tangents[:-1], tangents[1:]):
+        seg = np.linalg.norm(b - a)
+        pts, tang, arclen = bezier(a, a + ta * seg * 0.45, b - tb * seg * 0.45, b, n=120)
+        if all_pts:
+            pts, tang, arclen = pts[1:], tang[1:], arclen[1:]
+        all_pts.append(pts)
+        all_tang.append(tang)
+        all_len.append(arclen + offset)
+        offset += arclen[-1] if len(arclen) else 0
+    return np.concatenate(all_pts), np.concatenate(all_tang), np.concatenate(all_len)
+
+
+def draw_arm(layer, pts, tang, arclen, w0, w1, outline, band_at, shadow, white, white_at):
+    """Draw one arm along the sampled curve: black outline, pink fill, shadow band and dither at
+    the root, and (when white_at is set) a patch of white dither.
+
+    w0 is the width at the root, w1 the width at the wrist. The end is cut flat, so it joins the
+    cut edge of the hand. band_at is the arc length where the black shadow ends. shadow and white
+    are the dither textures (alpha arrays at the output scale)."""
+    keep = np.concatenate([[True], np.diff(arclen) > 1e-9])
+    pts, tang, arclen = pts[keep], tang[keep], arclen[keep]
+    s = np.arange(0, arclen[-1], 0.75)
+    pts = np.stack([np.interp(s, arclen, pts[:, 0]), np.interp(s, arclen, pts[:, 1])], 1)
+    tang = np.stack([np.interp(s, arclen, tang[:, 0]), np.interp(s, arclen, tang[:, 1])], 1)
+    tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
+    total = s[-1]
+    norm = np.stack([-tang[:, 1], tang[:, 0]], 1)
+    wmax = max(w0, w1)
+    x0, y0 = np.floor(pts.min(0) - wmax).astype(int)
+    x1, y1 = np.ceil(pts.max(0) + wmax).astype(int)
+    x0, y0 = max(x0, 0), max(y0, 0)
+    x1, y1 = min(x1, layer.width - 1), min(y1, layer.height - 1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    ys, xs = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+    p = np.stack([xs.ravel(), ys.ravel()], 1).astype(float)
+    best_d = np.full(len(p), np.inf)
+    best_i = np.zeros(len(p), dtype=int)
+    for start in range(0, len(pts), 64):
+        chunk = pts[start:start + 64]
+        d = ((p[:, None, :] - chunk[None, :, :]) ** 2).sum(-1)
+        i = d.argmin(1)
+        dv = d[np.arange(len(p)), i]
+        better = dv < best_d
+        best_d[better] = dv[better]
+        best_i[better] = i[better] + start
+    near = best_d < (wmax / 2 + 2) ** 2
+    p, best_d, best_i = p[near], best_d[near], best_i[near]
+    idx = (ys.ravel()[near], xs.ravel()[near])
+    rel = p - pts[best_i]
+    dist = np.sqrt(best_d)  # distance to the curve gives the edge, so tight bends stay solid
+    across = np.sign((rel * norm[best_i]).sum(1)) * dist
+    along = (rel * tang[best_i]).sum(1)
+    pos = s[best_i] + along  # arc length of each pixel
+    # The width changes to the width of the wrist over the last part of the arm.
+    taper = min(w0 * 3, total * 0.6)
+    f = np.clip((pos - (total - taper)) / max(taper, 1e-6), 0, 1)
+    half = (w0 + (w1 - w0) * f * f * (3 - 2 * f)) / 2
+    a_out = np.clip(half - dist + 0.5, 0, 1)
+    a_in = np.clip(half - outline - dist + 0.5, 0, 1)
+    # Flat cut at the wrist (a little under the hand, so no seam shows), not a round cap.
+    a_out *= np.clip(total + 2.5 - pos + 0.5, 0, 1)
+    rgb = PINK[None] * a_in[:, None]
+    # Black dither below the shadow band. The texture follows the arm.
+    v = pos - band_at
+    tx = np.clip((shadow.shape[1] / 2 + across).astype(int), 0, shadow.shape[1] - 1)
+    ty = np.clip(v.astype(int), 0, shadow.shape[0] - 1)
+    dots = np.where((v >= 0) & (v < shadow.shape[0]), shadow[ty, tx], 0.0)
+    rgb *= (1 - dots)[:, None]
+    rgb *= np.clip(v + 0.5, 0, 1)[:, None]  # the band itself
+    if white_at is not None:
+        at, turn = white_at
+        m = rot(turn)
+        uv = np.stack([pos - at, across], 1) @ m.T + np.array(white.shape[::-1]) / 2
+        ux, uy = uv[:, 0].astype(int), uv[:, 1].astype(int)
+        ok = (ux >= 0) & (uy >= 0) & (ux < white.shape[1]) & (uy < white.shape[0])
+        aw = np.where(ok, white[np.clip(uy, 0, white.shape[0] - 1), np.clip(ux, 0, white.shape[1] - 1)], 0.0) * a_in
+        rgb = rgb * (1 - aw[:, None]) + 255.0 * aw[:, None]
+    out = np.array(layer)
+    dst = out[idx].astype(float)
+    dst_a = dst[:, 3] / 255.0
+    out_a = a_out + dst_a * (1 - a_out)
+    mix = (rgb * a_out[:, None] + dst[:, :3] * dst_a[:, None] * (1 - a_out[:, None])) / np.maximum(out_a[:, None], 1e-6)
+    out[idx] = np.concatenate([mix, out_a[:, None] * 255], 1).clip(0, 255).astype(np.uint8)
+    layer.paste(Image.fromarray(out))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--in', dest='inp', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--target', action='append', required=True, help='X,Y where a fingertip points')
+    ap.add_argument('--angle', action='append', type=float, help='hand direction in degrees per target (0 = right, 90 = down)')
+    ap.add_argument('--body', default='auto', help='auto, or CX,CY of the body center')
+    ap.add_argument('--body-size', type=float, help='body width in px (default: 30%% of the image height without padding, but 100 to 140 px when the image is high enough)')
+    ap.add_argument('--keep', action='append', default=[], help='X0,Y0,X1,Y1 of a region the Seer must not cover (for example the text at a target)')
+    ap.add_argument('--seed', type=int, help='another number gives another random pose of the hands with no target')
+    ap.add_argument('--extras', default='auto', help='the hands with no target: auto, none, or a list such as open,magnifier')
+    ap.add_argument('--pad-left', type=int, default=0)
+    ap.add_argument('--pad-top', type=int, default=0)
+    ap.add_argument('--pad-bottom', type=int, default=0)
+    ap.add_argument('--pad-right', type=int, default=0)
+    args = ap.parse_args()
+
+    raw = Image.open(args.inp).convert('RGBA')
+    shot = pad(raw, args.pad_left, args.pad_right, args.pad_top, args.pad_bottom)
+    targets = [parse_point(t) + np.array([args.pad_left, args.pad_top]) for t in args.target]
+
+    # Small next to the UI: about as wide as 4 to 6 rows of a table are high.
+    body_w = args.body_size or min(max(raw.height * 0.3, 100.0), 140.0, raw.height * 0.45)
+    scale = body_w / BODY_REF_W
+    grow = max(0, round((MIN_OUTLINE / scale - 0.75 * UNIT) / 2))
+    part = {name: Part(name, grow) for name in MANIFEST if not MANIFEST[name].get('texture')}
+    body_h = part['body_a'].img.height * scale
+    arm_w = (ARM_W + 2 * grow) * scale
+    point = {sd: part['hand_point_' + ('left' if sd < 0 else 'right')] for sd in (-1, 1)}
+    hand_len = np.linalg.norm(point[-1].tip - point[-1].wrist) * scale
+    tail = arm_w * 0.4  # the arm runs straight for this length before the wrist
+
+    def to_image(pt, src_pts, src_anchor, dst_anchor, angle):
+        """Where points of a part land when src_anchor is on dst_anchor."""
+        return dst_anchor + ((np.asarray(src_pts, float) - src_anchor) * scale) @ rot(angle).T
+
+    def point_geom(tip, a):
+        """A hand that points in direction a (radians) with its fingertip on tip."""
+        pt = point[-1 if math.cos(a) < 0 else 1]
+        angle = a - math.atan2(pt.point_dir[1], pt.point_dir[0])
+        far = np.linalg.norm(pt.cover - pt.tip, axis=1) > 0.15 * np.linalg.norm(pt.tip - pt.wrist)
+        return dict(part=pt, angle=angle, anchor=pt.tip, at=tip,
+                    wrist=to_image(pt, pt.wrist, pt.tip, tip, angle), arrive=rot(angle) @ -pt.wrist_dir,
+                    pts=to_image(pt, pt.cover[far], pt.tip, tip, angle))
+
+    # Lines of text count as solid UI.
+    solid = 2 * int(body_w * 0.06) + 1
+    ui = np.asarray(Image.fromarray((ui_mask(shot) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(solid)), dtype=float) / 255
+    h, w = ui.shape
+    fixed_angles = [math.radians(args.angle[i]) if args.angle and i < len(args.angle) else None for i in range(len(targets))]
+    fixed_center = None if args.body == 'auto' else parse_point(args.body) + np.array([args.pad_left, args.pad_top])
+    keep = np.zeros(ui.shape, bool)
+    for k in args.keep:
+        x0, y0, x1, y1 = (int(float(v)) for v in k.split(','))
+        keep[max(y0 + args.pad_top, 0):y1 + args.pad_top, max(x0 + args.pad_left, 0):x1 + args.pad_left] = True
+    grow = int(arm_w / 2) * 2 + 1  # the keep regions grown by half an arm, so no arm edge touches them
+    keep_zone = np.asarray(Image.fromarray(keep.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(grow))) > 0
+
+    # The hands with no target. The same input gives the same pose and the same mix.
+    rng = np.random.default_rng(args.seed if args.seed is not None else [int(v) for t in targets for v in t])
+    extra_count = max(0, MIN_ARMS - len(targets))
+    if args.extras == 'none':
+        kinds = []
+    elif args.extras != 'auto':
+        kinds = [k.strip() for k in args.extras.split(',')]
+    elif extra_count == 2:
+        kinds = list(rng.permutation(['open', 'magnifier']))
+    else:
+        kinds = ['magnifier'] * extra_count
+    # Tilt (degrees, fingers or lens up), distance from the body and height, for each hand.
+    jitter = [dict(open=(rng.uniform(-6, 14), rng.uniform(0.6, 1.1), rng.uniform(-0.05, 0.18)),
+                   magnifier=(rng.uniform(10, 30), rng.uniform(0.55, 0.75), rng.uniform(0.08, 0.22))) for _ in kinds]
+    tie = int(rng.choice([-1, 1]))
+    wobble = [rng.choice([-1.0, 1.0]) * rng.uniform(0.5, 1.0) for _ in targets]
+    dither = [(rng.random() < 0.6, rng.uniform(0.35, 0.65), rng.uniform(0, math.tau)) for _ in range(len(targets) + len(kinds))]
+
+    def on_body(pts, c, bottom, margin):
+        """True for points on the body (a triangle with its tip at the top)."""
+        top = bottom - body_h
+        half = body_w / 2 * np.clip((pts[:, 1] - top) / (body_h * 0.87), 0, 1) + margin
+        return (pts[:, 1] > top - margin) & (pts[:, 1] < bottom + margin) & (np.abs(pts[:, 0] - c[0]) < half)
+
+    def extra_geom(kind, sd, c, bottom, lower, jit, stack):
+        tilt, gap, rise = jit[kind]
+        # The second hand of one kind on one side goes lower and further out, so the two arms nest.
+        gap, rise = gap + 0.6 * stack, rise - 0.5 * stack
+        pt = part[f'hand_{kind}_' + ('left' if sd < 0 else 'right')]
+        angle = -sd * math.radians(tilt)  # fingers (or lens) up by the tilt
+        if kind == 'open':
+            # Palm up beside the body, the wrist at about the height of the base (as in the art).
+            wrist = np.array([c[0] + sd * (body_w / 2 + arm_w * gap), bottom - body_h * rise + body_h * lower])
+        else:
+            # Beside the body and a little below its base, the lens away from the body. So it
+            # stays off the way of the arms that point down.
+            wrist = np.array([c[0] + sd * body_w * gap, bottom + body_h * rise + body_h * lower])
+        return dict(part=pt, angle=angle, anchor=pt.wrist, at=wrist, wrist=wrist, arrive=rot(angle) @ -pt.wrist_dir,
+                    pts=to_image(pt, pt.cover, pt.wrist, wrist, angle), kind=kind)
+
+    def extras_fit(c, bottom, hands):
+        if not kinds:
+            return [(0.0, [])]
+        origin = np.array([c[0], bottom + body_h * 0.25])
+        lines = [origin + (hd['pts'].mean(0) - origin) * np.linspace(0, 1, 12)[:, None] for hd in hands]
+        # Each hand with no target goes to the side with fewer arms, so the Seer is in balance.
+        left = sum(t[0] < c[0] for t in targets)
+        count, balanced = {-1: left, 1: len(targets) - left}, []
+        for _ in kinds:
+            sd = -1 if count[-1] < count[1] else 1 if count[1] < count[-1] else -balanced[-1] if balanced else tie
+            balanced.append(sd)
+            count[sd] += 1
+        # Other ways to place them, each with a cost: the mirror image, and all on one side (the
+        # real arms decide later which way is best). When the only hand is a magnifier and it has
+        # no room, an open hand takes its place. Two open hands are never the result.
+        combos = []
+        for combo in (balanced, [-sd for sd in balanced], [1] * len(kinds), [-1] * len(kinds)):
+            if combo not in combos:
+                combos.append(combo)
+        tries = [kinds] + ([['open']] if kinds == ['magnifier'] else [])
+        found = []
+        for swap, kinds_try in enumerate(tries):
+            for rank, combo in enumerate(combos):
+                for lower in (0.0, 0.25):
+                    for off_arms in (True, False):
+                        others = [hd['pts'] for hd in hands] + (lines if off_arms else [])
+                        cost, placed = (swap * 0.3 + rank * 0.6 + lower * 1.0 + (not off_arms) * 0.2) * body_w, []
+                        for k, sd in enumerate(combo):
+                            stack = sum(1 for j in range(k) if combo[j] == sd and kinds_try[j] == kinds_try[k])
+                            g = extra_geom(kinds_try[k], sd, c, bottom, lower, jitter[k], stack)
+                            pts = g['pts']
+                            xs, ys = pts[:, 0].astype(int), pts[:, 1].astype(int)
+                            if xs.min() < 0 or ys.min() < 0 or xs.max() >= w or ys.max() >= h or keep[ys, xs].any():
+                                break
+                            if on_body(pts, c, bottom, -arm_w * 0.2).any():
+                                break
+                            if any(np.linalg.norm(pts[:, None] - q[None], axis=-1).min() < arm_w for q in others + [p['pts'] for p in placed]):
+                                break
+                            placed.append(g)
+                            cost += ui[ys, xs].mean() * body_w * UI_COST[2]
+                        else:
+                            found.append((cost, placed))
+                            break
+            if found:
+                break
+        return sorted(found, key=lambda f: f[0])[:4] or None
+
+    def choose_layout():
+        """Pick the body center and one hand angle per target.
+
+        Hard rules: nothing covers a keep region, and everything stays in the image.
+        Then two costs decide: the length of the arms, and how much other UI the Seer covers.
+        So the Seer goes to free space (padding) when the arms do not become much longer."""
+        below = body_h * 0.5  # room under the body where the arms drop before they swoop
+        ui_int = np.pad(ui.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        keep_int = np.pad(keep.astype(float).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        options = []
+        for i, tip in enumerate(targets):
+            # A hand that points up more than 30 degrees looks wrong, so leave those out.
+            angs = [fixed_angles[i]] if fixed_angles[i] is not None else [math.radians(a) for a in range(0, 360, 10) if math.sin(math.radians(a)) >= -0.5]
+            opts = []
+            for a in angs:
+                g = point_geom(tip, a)
+                xs, ys = g['pts'][:, 0].astype(int), g['pts'][:, 1].astype(int)
+                inside = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+                if fixed_angles[i] is None and (not inside.all() or keep[ys, xs].any()):
+                    continue
+                g['cover'] = ui[ys[inside], xs[inside]].mean() if inside.any() else 1.0
+                opts.append(g)
+            if not opts:
+                raise SystemExit(f'No room for the hand at target {i + 1}: every direction covers a keep region or leaves the image.')
+            options.append(opts)
+
+        if fixed_center is not None:
+            centers = [fixed_center]
+        else:
+            centers = []
+            bw, bh = body_w * 1.05, body_h * 1.05 + below
+            step = max(6, int(body_w / 14))
+            for y in range(0, int(h - bh) + 1, step):
+                for x in range(0, int(w - bw) + 1, step):
+                    if rect_sum(keep_int, x, y, int(x + bw), int(y + bh)) == 0:
+                        centers.append(np.array([x + bw / 2, y + body_h * 1.05 / 2]))
+        if not centers:
+            raise SystemExit('No room for the body outside the keep regions. Capture a larger region or add padding.')
+
+        ranked, first = [], []
+        for c in centers:
+            x0, y0 = c[0] - body_w / 2, c[1] - body_h / 2
+            bottom = y0 + body_h
+            root = np.array([c[0], bottom])
+            body_cover = rect_sum(ui_int, max(int(x0), 0), max(int(y0), 0), min(int(x0 + body_w), w), min(int(bottom), h)) / (body_w * body_h)
+            total, swings, hands = 0.0, [], []
+            for opts in options:
+                best_opt = None
+                for g in opts:
+                    pts, wrist = g['pts'], g['wrist']
+                    # The hand must not lie on the body.
+                    if ((pts[:, 0] > x0 - arm_w) & (pts[:, 0] < x0 + body_w + arm_w) & (pts[:, 1] > y0 - arm_w) & (pts[:, 1] < bottom + below)).any():
+                        continue
+                    arm = np.linalg.norm(wrist - root)
+                    # A very short arm must bend tighter than its width allows.
+                    if arm < body_w * 0.75:
+                        continue
+                    swing = bool(wrist[1] < bottom - arm_w)
+                    if swing:
+                        # The arm drops under the base, goes out past the body's side, and rises to the wrist.
+                        sd = 1.0 if wrist[0] >= c[0] else -1.0
+                        turn = np.array([c[0] + sd * (body_w / 2 + arm_w * 1.2), bottom + body_h * 0.1])
+                        arm = body_h * 0.1 + abs(turn[0] - root[0]) + np.linalg.norm(wrist - turn)
+                        come = wrist - turn
+                    else:
+                        # Arms first drop under the base: a wrist just below the base costs the way down and back.
+                        arm += max(0.0, bottom + below * 0.5 - wrist[1]) * 0.8
+                        come = wrist - root
+                    # An arm that does not come from behind the hand must make a wide turn to get there.
+                    arm += (1 - come @ g['arrive'] / max(np.linalg.norm(come), 1e-6)) * hand_len
+                    # The straight way to the wrist stands in for the arm: it must not go across a
+                    # keep region, and it should go across little UI.
+                    line = wrist - come * np.linspace(0.1, 0.9, 12)[:, None]
+                    lx, ly = np.clip(line[:, 0].astype(int), 0, w - 1), np.clip(line[:, 1].astype(int), 0, h - 1)
+                    arm += keep_zone[ly, lx].mean() * body_w * 3 + ui[ly, lx].mean() * np.linalg.norm(come) * UI_COST[3]
+                    cost = arm + g['cover'] * body_w * UI_COST[0]
+                    if best_opt is None or cost < best_opt[0]:
+                        best_opt = (cost, swing, g)
+                if best_opt is None:
+                    break
+                total += best_opt[0]
+                swings.append(best_opt[1])
+                hands.append(best_opt[2])
+            else:
+                # A hand beside or above the base and another one below it on the same side
+                # would make the arms cross.
+                if any(len({sw for sw, t in zip(swings, targets) if np.sign(t[0] - c[0]) == sd}) > 1 for sd in (-1, 1)):
+                    continue
+                first.append((total + body_cover * body_w * UI_COST[1], c, hands, bottom))
+        # The hands with no target are slow to place, so only the best places for the body get them.
+        first.sort(key=lambda r: r[0])
+        for base, c, hands, bottom in first:
+            fit = extras_fit(c, bottom, hands)
+            if fit is not None:
+                ranked.append((base + fit[0][0], c, hands, base, fit))
+                if len(ranked) == 120:
+                    break
+        if not ranked:
+            raise SystemExit('No layout keeps the hands off the body and has room for the hands with no target. Capture a larger region or add padding.')
+        ranked.sort(key=lambda r: r[0])
+        # The best places that are not next to each other, so the caller can compare real arm lengths.
+        best = []
+        for r in ranked:
+            if all(np.abs(r[1] - b[1]).max() > body_w * 0.3 for b in best):
+                best.append(r)
+                if len(best) == 14:
+                    break
+        # One candidate for each way to place the hands with no target.
+        return [(base + cost, c, hands, extras) for _, c, hands, base, fit in best for cost, extras in fit]
+
+    def plan(layout_cost, center, hands, extras):
+        limbs = hands + extras
+        n = len(limbs)
+        ends, dirs = [g['wrist'] for g in limbs], [g['arrive'] for g in limbs]
+        # body_a looks down: use it when the body is above all its targets. If not, body_b looks
+        # to the side that has more targets.
+        box_bottom = center[1] + body_h / 2
+        above = all(t[1] > box_bottom and abs(t[0] - center[0]) < (t[1] - box_bottom) * 2.0 + body_w * 0.6 for t in targets)
+        left = sum(1 for t in targets if t[0] < center[0])
+        body = part['body_a' if above else 'body_b_left' if left > len(targets) - left else 'body_b_right']
+        bw, bh = body.img.width * scale, body.img.height * scale
+        body_origin = np.array([center[0] - bw / 2, box_bottom - bh])
+        bottom = box_bottom
+        body_left, body_right = body_origin[0], body_origin[0] + bw
+        body_layer = Image.new('RGBA', shot.size)
+        place(body_layer, body.img, scale, 0.0, np.zeros(2), body_origin)
+        body_alpha = np.array(body_layer)[..., 3] > 128
+        # The body plus a margin of half an arm: no arm may enter it after it has left the base.
+        clear = int(arm_w / 2 + 3) * 2 + 1
+        body_zone = np.asarray(Image.fromarray((body_alpha * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(clear))) > 0
+
+        # The arms come out from under the base, spread over its width as in the art. The base has
+        # room for BODY_SLOTS arms; with more hands, arms share a root.
+        slots = min(n, BODY_SLOTS)
+        edge = np.where(body.alpha.any(0), body.alpha.shape[0] - 1 - body.alpha[::-1].argmax(0), 0)  # bottom edge per column
+        roots = []
+        for k in range(slots):
+            sx = body.img.width * (0.5 + (k - (slots - 1) / 2) * SLOT_SPACING)
+            cols = np.arange(int(sx - ARM_W / 2), int(sx + ARM_W / 2) + 1)
+            sy = edge[cols].min() - ARM_W * 0.7  # under the body over the full width of the arm
+            roots.append(body_origin + np.array([sx, sy]) * scale)
+
+        def arm_curve(i, root, drop, wob=None):
+            """Down out of the base, then (for hands at or above the base) out past the body's side, then into the wrist."""
+            end, d = ends[i], dirs[i]
+            down = np.array([0.0, 1.0])
+            bend_end = end - d * tail
+            exit_pt = np.array([root[0], bottom + 0.1 * body_h + drop])
+            if i >= len(hands):
+                # The arm of a hand with no target turns close under the base, so it stays short.
+                exit_pt = np.array([root[0], bottom + 0.04 * body_h + drop * 0.6])
+            side = 1.0 if bend_end[0] >= root[0] else -1.0
+            lean = 1.0 if i >= len(hands) else 0.6
+            # Lean toward the hand's side at once: no straight piece down and no U under the base.
+            exit_tan = unit(down + np.array([side * lean, 0.0]))
+            out = drop
+            for _ in range(12):
+                pts_list, tan_list = [root, exit_pt], [down, exit_tan]
+                if i < len(hands) and bend_end[1] < bottom - arm_w:
+                    # The hand is beside or above the base: swing out past the body's side and rise
+                    # beside it. Higher hands rise closer to the body, so the arms nest.
+                    edge_x = body_right if side > 0 else body_left
+                    swing = np.array([edge_x + side * (arm_w * 1.2 + out), exit_pt[1] - 0.1 * body_h])
+                    pts_list.append(swing)
+                    lean_x = unit(bend_end - swing)[0] * 0.5
+                    tan_list.append(unit(np.array([lean_x if lean_x * side > 0 else 0.0, -1.0])))
+                if i < len(hands):
+                    span = bend_end - pts_list[-1]
+                    reach = np.linalg.norm(span)
+                    if reach > arm_w * 6:
+                        # A long stretch gets a lazy S-bend to one side.
+                        along = span / reach
+                        pts_list.append(pts_list[-1] + span * 0.5 + np.array([-along[1], along[0]]) * min(reach * 0.12, arm_w * 2) * (wobble[i] if wob is None else wob))
+                        tan_list.append(along)
+                pts_list.append(bend_end)
+                tan_list.append(d)
+                pts, tang, arclen = chain(pts_list, tan_list)
+                # After it is one margin below the base, the arm must stay clear of the body.
+                below = np.nonzero(pts[:, 1] > bottom + clear / 2)[0]
+                rest = pts[below[0]:] if len(below) else pts[:0]
+                xs = np.clip(rest[:, 0].astype(int), 0, body_zone.shape[1] - 1)
+                ys = np.clip(rest[:, 1].astype(int), 0, body_zone.shape[0] - 1)
+                if not body_zone[ys, xs].any():
+                    break
+                out += arm_w * 0.6
+                exit_pt = exit_pt + down * arm_w * 0.4
+            k = 12
+            line = bend_end + d * (np.arange(1, k + 1)[:, None] / k) * tail
+            return (np.concatenate([pts, line]), np.concatenate([tang, np.repeat(d[None], k, 0)]),
+                    np.concatenate([arclen, arclen[-1] + np.arange(1, k + 1) / k * tail]))
+
+        # Arms to higher hands leave the base with a shorter drop, so the arms nest and do not cross.
+        # Give each hand a root and a drop depth so the arms stay furthest apart (no crossing).
+        levels = [k * arm_w * 1.4 for k in range(slots)]
+        if n > BODY_SLOTS:
+            # Too many arms to search: hands left to right take roots left to right, and
+            # arms that share a root share its drop.
+            order = sorted(range(n), key=lambda i: ends[i][0])
+            shared = [0] * n
+            for r, i in enumerate(order):
+                shared[i] = r * slots // n
+            assignments = [(tuple(shared), tuple(shared))]
+        elif n > 3:
+            # Too many drop orders to search: higher hands get a shorter drop, so the arms nest.
+            by_height = sorted(range(n), key=lambda i: ends[i][1])
+            dperm = tuple(by_height.index(i) for i in range(n))
+            assignments = [(p, dperm) for p in itertools.permutations(range(n))]
+        else:
+            assignments = [(p, d) for p in itertools.permutations(range(n)) for d in itertools.permutations(range(n))]
+        best, best_key = None, None
+        for perm, dperm in assignments:
+            drops_try = [levels[dperm[i]] for i in range(n)]
+            curves = [arm_curve(i, roots[perm[i]], drops_try[i])[0] for i in range(n)]
+            crossings = sum(count_crossings(a, b) for a, b in itertools.combinations(curves, 2))
+            lengths = [np.linalg.norm(np.diff(cv, axis=0), axis=1).sum() for cv in curves]
+            length = sum(lengths)
+            # An arm with no target must not be longer than an arm that points.
+            if n <= BODY_SLOTS and len(hands) < n:
+                length += 5 * sum(max(0.0, v - min(lengths[:len(hands)])) for v in lengths[len(hands):])
+            # Points of one arm that lie on another arm (closer than one arm width).
+            overlap = 0
+            for ca, cb in itertools.combinations(curves, 2):
+                dist = np.linalg.norm(ca[::4, None] - cb[None, ::4], axis=-1)
+                overlap += int((dist.min(1) < arm_w * 1.1).sum())
+            # Short arms matter most; a crossing or arms on each other only add a small cost.
+            key = (-(length + crossings * arm_w * 3 + overlap * arm_w * 0.1), -crossings, -overlap)
+            if best_key is None or key > best_key:
+                best, best_key = (perm, drops_try), key
+        perm, drops = best
+        curves = [arm_curve(i, roots[perm[i]], drops[i]) for i in range(n)]
+
+        def covers(cv):
+            xs = np.clip(cv[:, 0].astype(int), 0, w - 1)
+            ys = np.clip(cv[:, 1].astype(int), 0, h - 1)
+            return int(keep_zone[ys, xs].sum()), float(ui[ys, xs].mean())
+
+        # The S-bend goes to the other side when that keeps the arm off a keep region or off UI.
+        for i in range(len(hands)):
+            alt = arm_curve(i, roots[perm[i]], drops[i], -wobble[i])
+            rest = [curves[j][0] for j in range(n) if j != i]
+            if covers(alt[0]) < covers(curves[i][0]) and sum(count_crossings(alt[0], o) for o in rest) <= sum(count_crossings(curves[i][0], o) for o in rest):
+                curves[i] = alt
+
+        overlap = -best_key[2] if n <= BODY_SLOTS else 0
+        crossings = -best_key[1]
+        # Arms must not lie on another hand.
+        on_hand = 0
+        for i, j in itertools.permutations(range(n), 2):
+            dist = np.linalg.norm(curves[i][0][::4, None] - limbs[j]['pts'][None], axis=-1)
+            on_hand += int((dist.min(1) < arm_w).sum())
+        off = sum(int(((cv[0] < arm_w / 2).any(1) | (cv[0][:, 0] > shot.width - arm_w / 2) | (cv[0][:, 1] > shot.height - arm_w / 2)).sum()) for cv in curves)
+        length = sum(cv[2][-1] for cv in curves)
+        overlap = 0 if n == 1 or n > BODY_SLOTS else overlap
+        # An arm that arcs over the top of the body looks wrong, too.
+        for cv, _, _ in curves:
+            overlap += int(((cv[:, 0] > body_left - arm_w) & (cv[:, 0] < body_right + arm_w) & (cv[:, 1] < body_origin[1] + bh * 0.5)).sum())
+        # Arms should not cover a keep region either (a strong cost, but not a hard rule).
+        keep_hits, ui_len = 0, 0.0
+        for cv, _, al in curves:
+            hits, share = covers(cv)
+            keep_hits += hits
+            ui_len += share * al[-1]
+        score = (off, length + ui_len * UI_COST[4] + layout_cost + keep_hits * arm_w * 0.5 + crossings * arm_w * 3 + overlap * arm_w * 0.1 + on_hand * arm_w * 0.6)
+        return score, dict(limbs=limbs, curves=curves, body_layer=body_layer, body_alpha=body_alpha, body=body, hands=len(hands))
+
+    _, st = min((plan(*cand) for cand in choose_layout()), key=lambda r: r[0])
+    limbs, curves, body_layer, body_alpha = st['limbs'], st['curves'], st['body_layer'], st['body_alpha']
+
+    def texture(name, box=None):
+        """Alpha of a dither texture at the output scale."""
+        img = Image.open(os.path.join(PARTS, name + '.png')).convert('RGBA').getchannel('A')
+        if box:
+            img = img.crop(box)
+        img = img.resize((max(2, round(img.width * scale)), max(2, round(img.height * scale))), Image.LANCZOS)
+        return np.asarray(img, float) / 255.0
+
+    shadow = texture('arm_shadow', (0, MANIFEST['arm_shadow']['shadow_band_height'], *MANIFEST['arm_shadow']['size']))
+    white = texture('arm_dither_white')
+
+    out = shot.copy()
+    # The arms with no target first, so the arms that point are on top where arms overlap.
+    for i in sorted(range(len(limbs)), key=lambda i: i < st['hands']):
+        pts, tang, arclen = curves[i]
+        g = limbs[i]
+        if (pts.min(0) < arm_w / 2).any() or pts[:, 0].max() > shot.width - arm_w / 2 or pts[:, 1].max() > shot.height - arm_w / 2:
+            name = f'the arm to target {i + 1}' if i < st['hands'] else 'an arm with no target'
+            print(f'warning: {name} leaves the image; capture a larger region or add padding', file=sys.stderr)
+        # The black shadow starts where the arm comes out from under the body.
+        xs = np.clip(pts[:, 0].astype(int), 0, shot.width - 1)
+        ys = np.clip(pts[:, 1].astype(int), 0, shot.height - 1)
+        outside = np.nonzero(~body_alpha[ys, xs])[0]
+        band_at = arclen[outside[0]] + BAND * scale if len(outside) else 0.0
+        has_white, where, turn = dither[i]
+        white_at = (arclen[-1] * where, turn) if has_white and arclen[-1] > arm_w * 7 else None
+        limb = Image.new('RGBA', shot.size)
+        draw_arm(limb, pts, tang, arclen, arm_w, g['part'].wrist_w * scale, g['part'].outline * scale, band_at, shadow, white, white_at)
+        out.alpha_composite(limb)
+    out.alpha_composite(body_layer)
+    for i in sorted(range(len(limbs)), key=lambda i: i < st['hands']):
+        g = limbs[i]
+        hand = Image.new('RGBA', shot.size)
+        place(hand, g['part'].img, scale, g['angle'], g['anchor'], g['at'])
+        out.alpha_composite(hand)
+    out.convert('RGB').save(args.out)
+    print(args.out)
+
+
+if __name__ == '__main__':
+    main()
