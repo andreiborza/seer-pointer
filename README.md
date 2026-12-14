@@ -69,7 +69,7 @@ Use `--target` and `--keep` more than once for more spots.
 | `--target X,Y` | A point for a fingertip. |
 | `--keep X0,Y0,X1,Y1` | A region that the Seer must not cover. |
 | `--pad-left`, `--pad-right`, `--pad-top`, `--pad-bottom` `PX` | Add free space on one side of the image. |
-| `--no-expand` | Keep the size of the image when a part of the Seer leaves it. |
+| `--no-expand` | Keep the size of the image. The script then adds no room for the Seer. |
 | `--seed N` | Another random pose for the hands that do not point. |
 | `--body-size PX` | Width of the body. The default is 30% of the image height, held between 100 and 140 px. |
 | `--body CX,CY` | Put the center of the body at this point. |
@@ -84,8 +84,9 @@ Use `--target` and `--keep` more than once for more spots.
 - The script prints a warning when an arm that points is longer than 3 body widths. Then remove keep regions that are not necessary, or add padding near the targets. Do not move the Seer away with `--body`.
 - The Seer always has at least 4 arms, and one hand holds a magnifier. The other added hands are open hands: two with 1 target, one with 2 targets, none with 3 targets. An open hand has its palm up. With 4 or more targets, the Seer gets the magnifier when the magnifier has room.
 - Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
+- An arm comes into its hand from behind. A short arm that turns about 90 degrees at the wrist looks like a leg and a foot, so the script moves the body behind the hand, and adds room on that side of the image when it must.
 - An arm and its hand are one layer. Where the arms overlap, the script picks the order that hides the least of the hands, so no hand is cut by another arm.
-- All of the Seer is in the result. When a part of the Seer leaves the image, the script makes the image larger on that side and prints a note. `--no-expand` keeps the size.
+- All of the Seer is in the result. When a part of the Seer leaves the image, or when the Seer needs room behind a hand, the script makes the image larger on that side and prints a note. `--no-expand` keeps the size.
 - The same input gives the same result.
 
 ## Files

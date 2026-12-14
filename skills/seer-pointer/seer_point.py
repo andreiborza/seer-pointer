@@ -49,6 +49,10 @@ SLOT_SPACING = 0.21  # distance between two arm roots, in body widths (as in the
 UI_COST = (1.2, 4.0, 0.8, 1.5, 2.5)
 STEEP_COST = 0.9  # in body widths: an arm that comes straight down into its hand
 LAP_COST = 4.0  # in body widths: two hands that point and lie fully on each other
+BEND_FREE = 45.0  # degrees: an arm can turn this much at its wrist at no cost
+BEND_COST = 2.0  # in body widths: a short arm that comes down to its hand and turns 90 degrees at the wrist
+BEND_SHORT, BEND_LONG = 6.5, 8.5  # in arm widths: a shorter arm has the full cost, a longer arm makes a wide bend and has none
+BEND_LIMIT = 0.2  # with a sharper turn than this (as a part of 90 degrees), the script adds room behind the hand and tries again
 LONG_ARM = 3.0  # in body widths: an arm that points and is longer than this gets a warning
 
 
@@ -130,15 +134,29 @@ class Part:
 
 
 def place(layer, src, scale, angle, src_anchor, dst_anchor):
-    """Draw src on layer: scaled and rotated by angle (radians), with src_anchor (part px) on dst_anchor."""
+    """Draw src on layer: scaled and rotated by angle (radians), with src_anchor (part px) on dst_anchor.
+
+    A pixel center is at a whole number in the two images. The part is drawn k times larger and
+    then averaged down. This keeps the exact scale and place (an arm must meet its hand to a part
+    of a pixel), and no filter overshoots at the flat cut of a wrist, which would show as a line."""
+    k = int(np.clip(round(1 / scale), 2, 6))
     w, h = src.size
-    small = src.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
-    anchor = np.array(src_anchor, float) * np.array([small.width / w, small.height / h])
-    c, s = math.cos(-angle), math.sin(-angle)
-    a, b, d, e = c, -s, s, c
-    cx = anchor[0] - a * dst_anchor[0] - b * dst_anchor[1]
-    cy = anchor[1] - d * dst_anchor[0] - e * dst_anchor[1]
-    layer.alpha_composite(small.transform(layer.size, Image.AFFINE, (a, b, cx, d, e, cy), resample=Image.BICUBIC))
+    m = rot(angle) * scale  # part px to image px
+    corners = (np.array([[0, 0], [w, 0], [0, h], [w, h]], float) - 0.5 - src_anchor) @ m.T + dst_anchor
+    x0, y0 = np.maximum(np.floor(corners.min(0)).astype(int) - 1, 0)
+    x1, y1 = np.minimum(np.ceil(corners.max(0)).astype(int) + 2, layer.size)
+    if x1 <= x0 or y1 <= y0:
+        return
+    # The fine pixel (u, v) is at the image point (x0 - 0.5 + (u + 0.5) / k, y0 - 0.5 + (v + 0.5) / k).
+    inv = np.linalg.inv(m)
+    a = inv / k
+    c = np.asarray(src_anchor, float) + inv @ (np.array([x0, y0]) - 0.5 - dst_anchor) + 0.5
+    fine = src.transform(((x1 - x0) * k, (y1 - y0) * k), Image.AFFINE, (a[0, 0], a[0, 1], c[0], a[1, 0], a[1, 1], c[1]), resample=Image.BILINEAR)
+    px = np.asarray(fine, float)
+    alpha = px[..., 3:] / 255.0
+    pre = np.concatenate([px[..., :3] * alpha, alpha], -1).reshape(y1 - y0, k, x1 - x0, k, 4).mean((1, 3))
+    rgba = np.concatenate([pre[..., :3] / np.maximum(pre[..., 3:], 1e-6), pre[..., 3:] * 255.0], -1)
+    layer.alpha_composite(Image.fromarray(rgba.round().clip(0, 255).astype(np.uint8), 'RGBA'), (int(x0), int(y0)))
 
 
 def parse_point(s):
@@ -302,10 +320,29 @@ def main():
     ap.add_argument('--pad-right', type=int, default=0)
     ap.add_argument('--no-expand', action='store_true', help='keep the size of the image when a part of the Seer leaves it (the default makes the image larger)')
     args = ap.parse_args()
+    turn, behind, body_w, finish = solve(args)
+    if turn > BEND_LIMIT and args.body == 'auto' and not args.no_expand:
+        # A short arm comes down to a hand that points to the side: it looks like a leg and a foot.
+        # With room behind the hand, the body can go there, and the arm comes into the hand from behind.
+        room = [0, 0, 0, 0]  # left, top, right, bottom
+        room[(2 if behind[0] > 0 else 0) if abs(behind[0]) >= abs(behind[1]) else (3 if behind[1] > 0 else 1)] = int(body_w)
+        again = solve(args, tuple(room))
+        if again[0] <= BEND_LIMIT:
+            finish = again[3]
+    finish()
+
+
+def solve(args, room=(0, 0, 0, 0)):
+    """Find the place and the pose of the Seer. Give back the sharpest turn of an arm at its wrist,
+    the direction behind that hand, the body width, and the function that draws the result.
+
+    room is free space that the script adds by itself (left, top, right, bottom). The part of it
+    that the Seer does not use is cut off again."""
+    pl, pt, pr, pb = args.pad_left + room[0], args.pad_top + room[1], args.pad_right + room[2], args.pad_bottom + room[3]
 
     raw = Image.open(args.inp).convert('RGBA')
-    shot = pad(raw, args.pad_left, args.pad_right, args.pad_top, args.pad_bottom)
-    targets = [parse_point(t) + np.array([args.pad_left, args.pad_top]) for t in args.target]
+    shot = pad(raw, pl, pr, pt, pb)
+    targets = [parse_point(t) + np.array([pl, pt]) for t in args.target]
 
     # Small next to the UI: about as wide as 4 to 6 rows of a table are high.
     body_w = args.body_size or min(max(raw.height * 0.3, 100.0), 140.0, raw.height * 0.45)
@@ -322,6 +359,17 @@ def main():
         """Where points of a part land when src_anchor is on dst_anchor."""
         return dst_anchor + ((np.asarray(src_pts, float) - src_anchor) * scale) @ rot(angle).T
 
+    def late_turn(root, wrist, arrive):
+        """How sharp an arm that goes down to its hand turns at the wrist: 0 (not) to 2, and 1 is 90 degrees.
+
+        A short arm that comes down to a hand that points to the side looks like a leg and a foot.
+        A long arm makes a wide bend, so it counts less."""
+        come = wrist - root
+        reach = max(float(np.linalg.norm(come)), 1e-6)
+        bend = math.degrees(math.acos(min(1.0, max(-1.0, float(come @ arrive) / reach))))
+        short = min(max((BEND_LONG - reach / arm_w) / (BEND_LONG - BEND_SHORT), 0.0), 1.0)
+        return min(max((bend - BEND_FREE) / (90 - BEND_FREE), 0.0), 2.0) * short
+
     def point_geom(tip, a):
         """A hand that points in direction a (radians) with its fingertip on tip."""
         pt = point[-1 if math.cos(a) < 0 else 1]
@@ -336,16 +384,16 @@ def main():
     ui = np.asarray(Image.fromarray((ui_mask(shot) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(solid)), dtype=float) / 255
     h, w = ui.shape
     fixed_angles = [math.radians(args.angle[i]) if args.angle and i < len(args.angle) else None for i in range(len(targets))]
-    fixed_center = None if args.body == 'auto' else parse_point(args.body) + np.array([args.pad_left, args.pad_top])
+    fixed_center = None if args.body == 'auto' else parse_point(args.body) + np.array([pl, pt])
     keep = np.zeros(ui.shape, bool)
     for k in args.keep:
         x0, y0, x1, y1 = (int(float(v)) for v in k.split(','))
-        keep[max(y0 + args.pad_top, 0):y1 + args.pad_top, max(x0 + args.pad_left, 0):x1 + args.pad_left] = True
+        keep[max(y0 + pt, 0):y1 + pt, max(x0 + pl, 0):x1 + pl] = True
     grow = int(arm_w / 2) * 2 + 1  # the keep regions grown by half an arm, so no arm edge touches them
     keep_zone = np.asarray(Image.fromarray(keep.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(grow))) > 0
 
     # The hands with no target. The same input gives the same pose and the same mix.
-    rng = np.random.default_rng(args.seed if args.seed is not None else [int(v) for t in targets for v in t])
+    rng = np.random.default_rng(args.seed if args.seed is not None else [int(v) for t in targets for v in t - np.array([room[0], room[1]])])
     if args.extras == 'none':
         kinds = []
     elif args.extras != 'auto':
@@ -518,6 +566,7 @@ def main():
                         # Arms first drop under the base: a wrist just below the base costs the way down and back.
                         arm += max(0.0, bottom + below * 0.5 - wrist[1]) * 0.8
                         come = wrist - root
+                        arm += late_turn(root, wrist, g['arrive']) * body_w * BEND_COST
                     # An arm that does not come from behind the hand must make a wide turn to get there.
                     arm += (1 - come @ g['arrive'] / max(np.linalg.norm(come), 1e-6)) * hand_len
                     # The straight way to the wrist stands in for the arm: it must not go across a
@@ -731,93 +780,109 @@ def main():
 
     _, st = min((plan(*cand) for cand in choose_layout()), key=lambda r: r[0])
     limbs, curves = st['limbs'], st['curves']
+    # The sharpest turn at a wrist, for the arms that go down to a hand that points.
+    base_y = st['body_origin'][1] + st['body_size'][1]
+    turns = [late_turn(curves[i][0][0], curves[i][0][-1], limbs[i]['arrive']) if curves[i][0][-1][1] >= base_y - arm_w else 0.0 for i in range(st['hands'])]
+    worst = int(np.argmax(turns))
 
-    # All of the Seer must be in the result: the image gets larger on a side where a part leaves it.
-    lo = np.minimum.reduce([st['body_origin']] + [cv[0].min(0) - arm_w / 2 for cv in curves] + [g['pts'].min(0) for g in limbs])
-    hi = np.maximum.reduce([st['body_origin'] + st['body_size']] + [cv[0].max(0) + arm_w / 2 for cv in curves] + [g['pts'].max(0) for g in limbs])
-    over = np.concatenate([-lo, hi - np.array(shot.size)])  # left, top, right, bottom
-    more = np.where(over > 0, np.ceil(over + arm_w * 0.4), 0).astype(int)
-    shift = np.zeros(2)
-    if more.any() and args.no_expand:
-        print('warning: a part of the Seer leaves the image; capture a larger region, add padding, or do not use --no-expand', file=sys.stderr)
-    elif more.any():
-        shot = pad(shot, more[0], more[2], more[1], more[3])
-        shift = more[:2].astype(float)
-        curves = [(pts + shift, tang, arclen) for pts, tang, arclen in curves]
-        limbs = [dict(g, at=g['at'] + shift) for g in limbs]
-        sides = ', '.join(f'{name} +{v} px' for name, v in zip(('left', 'top', 'right', 'bottom'), more) if v)
-        print(f'note: the image is larger now ({sides}), so that all of the Seer is in it', file=sys.stderr)
-    body_layer = Image.new('RGBA', shot.size)
-    place(body_layer, st['body'].img, scale, 0.0, np.zeros(2), st['body_origin'] + shift)
-    body_alpha = np.array(body_layer)[..., 3] > 128
+    def finish():
+        nonlocal shot, limbs, curves
 
-    def texture(name, box=None):
-        """Alpha of a dither texture at the output scale."""
-        img = Image.open(os.path.join(PARTS, name + '.png')).convert('RGBA').getchannel('A')
-        if box:
-            img = img.crop(box)
-        img = img.resize((max(2, round(img.width * scale)), max(2, round(img.height * scale))), Image.LANCZOS)
-        return np.asarray(img, float) / 255.0
+        # All of the Seer must be in the result: the image gets larger on a side where a part leaves it.
+        lo = np.minimum.reduce([st['body_origin']] + [cv[0].min(0) - arm_w / 2 for cv in curves] + [g['pts'].min(0) for g in limbs])
+        hi = np.maximum.reduce([st['body_origin'] + st['body_size']] + [cv[0].max(0) + arm_w / 2 for cv in curves] + [g['pts'].max(0) for g in limbs])
+        over = np.concatenate([-lo, hi - np.array(shot.size)])  # left, top, right, bottom
+        more = np.where(over > 0, np.ceil(over + arm_w * 0.4), 0).astype(int)
+        shift = np.zeros(2)
+        if more.any() and args.no_expand:
+            print('warning: a part of the Seer leaves the image; capture a larger region, add padding, or do not use --no-expand', file=sys.stderr)
+        elif more.any():
+            shot = pad(shot, more[0], more[2], more[1], more[3])
+            shift = more[:2].astype(float)
+            curves = [(pts + shift, tang, arclen) for pts, tang, arclen in curves]
+            limbs = [dict(g, at=g['at'] + shift) for g in limbs]
+        body_layer = Image.new('RGBA', shot.size)
+        place(body_layer, st['body'].img, scale, 0.0, np.zeros(2), st['body_origin'] + shift)
+        body_alpha = np.array(body_layer)[..., 3] > 128
 
-    shadow = texture('arm_shadow', (0, MANIFEST['arm_shadow']['shadow_band_height'], *MANIFEST['arm_shadow']['size']))
-    white = texture('arm_dither_white')
+        def texture(name, box=None):
+            """Alpha of a dither texture at the output scale."""
+            img = Image.open(os.path.join(PARTS, name + '.png')).convert('RGBA').getchannel('A')
+            if box:
+                img = img.crop(box)
+            img = img.resize((max(2, round(img.width * scale)), max(2, round(img.height * scale))), Image.LANCZOS)
+            return np.asarray(img, float) / 255.0
 
-    out = shot.copy()
-    # Which part is on top at each pixel: -1 none, i the arm of limb i, n + 1 + i the hand of limb i.
-    n = len(limbs)
-    owner = np.full((shot.height, shot.width), -1)
+        shadow = texture('arm_shadow', (0, MANIFEST['arm_shadow']['shadow_band_height'], *MANIFEST['arm_shadow']['size']))
+        white = texture('arm_dither_white')
 
-    def lay(layer, ident):
-        out.alpha_composite(layer)
-        owner[np.array(layer)[..., 3] > 128] = ident
+        out = shot.copy()
+        # Which part is on top at each pixel: -1 none, i the arm of limb i, n + 1 + i the hand of limb i.
+        n = len(limbs)
+        owner = np.full((shot.height, shot.width), -1)
 
-    arms, hands_on = [], []
-    for i in range(n):
-        pts, tang, arclen = curves[i]
-        g = limbs[i]
-        if i < st['hands'] and arclen[-1] > body_w * LONG_ARM:
-            print(f'warning: the arm to target {i + 1} is long ({arclen[-1] / body_w:.1f} body widths); a Seer near its targets looks better: '
-                  'do not move it away with --body, remove keep regions that are not necessary or add padding near the targets', file=sys.stderr)
-        # The black shadow starts where the arm comes out from under the body.
-        xs = np.clip(pts[:, 0].astype(int), 0, shot.width - 1)
-        ys = np.clip(pts[:, 1].astype(int), 0, shot.height - 1)
-        outside = np.nonzero(~body_alpha[ys, xs])[0]
-        band_at = arclen[outside[0]] + BAND * scale if len(outside) else 0.0
-        has_white, where, turn = dither[i]
-        white_at = (arclen[-1] * where, turn) if has_white and arclen[-1] > arm_w * 7 else None
-        limb = Image.new('RGBA', shot.size)
-        draw_arm(limb, pts, tang, arclen, arm_w, g['part'].wrist_w * scale, g['part'].outline * scale, band_at, shadow, white, white_at)
-        hand = Image.new('RGBA', shot.size)
-        place(hand, g['part'].img, scale, g['angle'], g['anchor'], g['at'])
-        arms.append(limb)
-        hands_on.append(hand)
+        def lay(layer, ident):
+            out.alpha_composite(layer)
+            owner[np.array(layer)[..., 3] > 128] = ident
 
-    # A limb (arm and hand) lies fully on the limbs before it, so no arm goes under a hand and
-    # comes out on top of it. The order hides the least of the hands, and a hidden fingertip
-    # counts most. When nothing is hidden, the limbs that point are on top.
-    order = sorted(range(n), key=lambda i: i < st['hands'])
-    if 1 < n <= 7:
-        cover = [np.array(a)[..., 3] > 128 for a in arms]
-        solid = [np.array(h)[..., 3] > 128 for h in hands_on]
-        yy, xx = np.mgrid[:shot.height, :shot.width]
-        hidden = np.zeros((n, n))
-        for a, b in itertools.permutations(range(n), 2):
-            top = cover[b] | solid[b]
-            hidden[a, b] = (solid[a] & top).sum()
-            if a < st['hands']:
-                tip = solid[a] & ((xx - limbs[a]['at'][0]) ** 2 + (yy - limbs[a]['at'][1]) ** 2 < (hand_len * 0.45) ** 2)
-                hidden[a, b] += 6 * (tip & top).sum() + (0.5 if b >= st['hands'] else 0)
-        order = list(min(itertools.permutations(order), key=lambda seq: sum(hidden[a, b] for k, a in enumerate(seq) for b in seq[k + 1:])))
-    for i in order:
-        lay(arms[i], i)
-        lay(hands_on[i], n + 1 + i)
-    # The body is on the roots of the arms, but not on a hand that touches it.
-    body_arr = np.array(body_layer)
-    body_arr[owner > n, 3] = 0
-    out.alpha_composite(Image.fromarray(body_arr))
-    out.convert('RGB').save(args.out)
-    print(args.out)
+        arms, hands_on = [], []
+        for i in range(n):
+            pts, tang, arclen = curves[i]
+            g = limbs[i]
+            if i < st['hands'] and arclen[-1] > body_w * LONG_ARM:
+                print(f'warning: the arm to target {i + 1} is long ({arclen[-1] / body_w:.1f} body widths); a Seer near its targets looks better: '
+                      'do not move it away with --body, remove keep regions that are not necessary or add padding near the targets', file=sys.stderr)
+            # The black shadow starts where the arm comes out from under the body.
+            xs = np.clip(pts[:, 0].astype(int), 0, shot.width - 1)
+            ys = np.clip(pts[:, 1].astype(int), 0, shot.height - 1)
+            outside = np.nonzero(~body_alpha[ys, xs])[0]
+            band_at = arclen[outside[0]] + BAND * scale if len(outside) else 0.0
+            has_white, where, turn = dither[i]
+            white_at = (arclen[-1] * where, turn) if has_white and arclen[-1] > arm_w * 7 else None
+            limb = Image.new('RGBA', shot.size)
+            draw_arm(limb, pts, tang, arclen, arm_w, g['part'].wrist_w * scale, g['part'].outline * scale, band_at, shadow, white, white_at)
+            hand = Image.new('RGBA', shot.size)
+            place(hand, g['part'].img, scale, g['angle'], g['anchor'], g['at'])
+            arms.append(limb)
+            hands_on.append(hand)
 
+        # A limb (arm and hand) lies fully on the limbs before it, so no arm goes under a hand and
+        # comes out on top of it. The order hides the least of the hands, and a hidden fingertip
+        # counts most. When nothing is hidden, the limbs that point are on top.
+        order = sorted(range(n), key=lambda i: i < st['hands'])
+        if 1 < n <= 7:
+            cover = [np.array(a)[..., 3] > 128 for a in arms]
+            solid = [np.array(h)[..., 3] > 128 for h in hands_on]
+            yy, xx = np.mgrid[:shot.height, :shot.width]
+            hidden = np.zeros((n, n))
+            for a, b in itertools.permutations(range(n), 2):
+                top = cover[b] | solid[b]
+                hidden[a, b] = (solid[a] & top).sum()
+                if a < st['hands']:
+                    tip = solid[a] & ((xx - limbs[a]['at'][0]) ** 2 + (yy - limbs[a]['at'][1]) ** 2 < (hand_len * 0.45) ** 2)
+                    hidden[a, b] += 6 * (tip & top).sum() + (0.5 if b >= st['hands'] else 0)
+            order = list(min(itertools.permutations(order), key=lambda seq: sum(hidden[a, b] for k, a in enumerate(seq) for b in seq[k + 1:])))
+        for i in order:
+            lay(arms[i], i)
+            lay(hands_on[i], n + 1 + i)
+        # The body is on the roots of the arms, but not on a hand that touches it.
+        body_arr = np.array(body_layer)
+        body_arr[owner > n, 3] = 0
+        out.alpha_composite(Image.fromarray(body_arr))
+        # The room that the script added and the Seer does not use is cut off again.
+        edge = arm_w * 0.4
+        cut = [int(min(max(lo[0] + shift[0] - edge, 0), room[0])), int(min(max(lo[1] + shift[1] - edge, 0), room[1])),
+               int(min(max(out.width - (hi[0] + shift[0] + edge), 0), room[2])), int(min(max(out.height - (hi[1] + shift[1] + edge), 0), room[3]))]
+        out = out.crop((cut[0], cut[1], out.width - cut[2], out.height - cut[3]))
+        grown = [room[0] + (0 if args.no_expand else more[0]) - cut[0], room[1] + (0 if args.no_expand else more[1]) - cut[1],
+                 room[2] + (0 if args.no_expand else more[2]) - cut[2], room[3] + (0 if args.no_expand else more[3]) - cut[3]]
+        if any(grown):
+            sides = ', '.join(f'{name} +{v} px' for name, v in zip(('left', 'top', 'right', 'bottom'), grown) if v)
+            print(f'note: the image is larger now ({sides}), so that the Seer has room', file=sys.stderr)
+        out.convert('RGB').save(args.out)
+        print(args.out)
+
+    return turns[worst], -np.asarray(limbs[worst]['arrive']), body_w, finish
 
 if __name__ == '__main__':
     main()

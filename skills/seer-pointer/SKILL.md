@@ -51,8 +51,9 @@ The caller is a person, or another skill or instruction that refers to this skil
   - 4 or more targets: the script adds one hand with a magnifier, when the magnifier has room.
 - **Open hands.** An open hand has its palm up, beside the body. Two open hands can be on one side of the body or on the two sides.
 - **Arm shape.** Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
+- **Wrist.** An arm comes into its hand from behind. A short arm that comes down to a hand and turns about 90 degrees at the wrist looks like a leg and a foot, so the script moves the body behind the hand. When there is no room there, the script adds room on that side of the image and finds the place again (this run takes about twice as long).
 - **Overlaps.** An arm and its hand are one layer, so an arm never goes under a hand and then comes out on top of it. The layer order hides as little of the hands as possible.
-- **Image size.** All of the Seer is in the result. When a part of the Seer leaves the image, the script makes the image larger on that side, fills the new space with the background color, and prints a note with the number of pixels.
+- **Image size.** All of the Seer is in the result. When a part of the Seer leaves the image, or when the Seer needs room behind a hand, the script makes the image larger on that side, fills the new space with the background color, and prints a note with the number of pixels.
 - **Pose.** The same input gives the same result. `--seed <n>` gives a different pose for the added hands.
 
 ## Options
@@ -62,7 +63,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 | `--target X,Y` | A point for a fingertip. Repeat it for more targets. |
 | `--keep X0,Y0,X1,Y1` | A region that the Seer must not cover. Repeat it for more regions. |
 | `--pad-left`, `--pad-right`, `--pad-top`, `--pad-bottom` `PX` | Add free space on one side of the image. Targets and keep regions stay in the pixels of the input image. |
-| `--no-expand` | Keep the size of the image when a part of the Seer leaves it. The script then only prints a warning. |
+| `--no-expand` | Keep the size of the image. The script then only prints a warning when a part of the Seer leaves the image, and it does not add room behind a hand. |
 | `--seed N` | Another random pose for the added hands. |
 | `--body-size PX` | Width of the body. The default is 30% of the image height (padding does not count), held between 100 and 140 px. |
 | `--body CX,CY` | Put the center of the body at this point. The default is `auto`. |
@@ -90,6 +91,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 - The Seer does not cover a label that the reader needs to understand a target. If it does, add a keep region for that label and run the script again.
 - Each arm is one smooth piece and joins its hand with no visible line.
 - No arm goes across the body.
+- No short arm turns about 90 degrees at its wrist (a leg and a foot). If one does, add padding on the side behind that hand, or remove `--no-expand` and `--body`.
 - No arm that points is longer than about 3 body widths, unless the targets are far from each other.
 - It is clear at once which hands point. The added hands are close to the body on short arms.
 - All of the Seer is inside the image: the body, each hand, and each arm.
