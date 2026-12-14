@@ -20,6 +20,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 ## Output
 
 - The path of the new image. By default, write a new file next to the input (`<name>-seer.png`). Write over the input only when the caller asks for it.
+- The new image can be larger than the input: the script adds space when the Seer needs it. Tell the caller when the size changed.
 - One line for each hand that points: what it points at.
 - If you cannot place the Seer (there is nothing to point at, or there is no room and padding does not help), say so and give back the image with no change.
 
@@ -27,7 +28,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 
 1. **Look at the image.** Open the screenshot with Read. Find each spot that the reader must see. Use one target for each spot.
 2. **Pick each target.** A target is a point in the pixels of the image file (`x,y`, with `0,0` at the top left). If your view of the image is scaled down, get the size of the file and scale your coordinates up. Put it just beside the text or the element, on the free side, so the fingertip touches it and covers nothing. For a row in a table, a few pixels after the end of the text is a good point.
-3. **Mark the keep regions.** `--keep x0,y0,x1,y1` marks a region that the reader must see: the text or the element at the target. The body and the hands never cover a keep region, and the arms stay off it when they can. Use one `--keep` for each region. Also keep the labels that a reader needs to understand the target, for example the header of the column and the name of the row.
+3. **Mark the keep regions.** `--keep x0,y0,x1,y1` marks a region that the reader must see: the text or the element at the target. The body and the hands never cover a keep region, and the arms stay off it when they can. Use one `--keep` for each region. Also keep the labels that a reader needs to understand the target, for example the header of the column and the name of the row. Do not mark a row or a line only because it is next to a target. Each keep region takes room from the hands and the arms, and a keep region directly under a target stops a hand that points straight to the side.
 4. **Run the script.**
 
    ```bash
@@ -41,14 +42,17 @@ The caller is a person, or another skill or instruction that refers to this skil
 
 ## What the script does
 
-- **Place.** The Seer goes to free space first (the page background, or padding), and the arms stay off text, when the arms do not become much longer. When there is no free space, the Seer can cover parts of the image that are not in a keep region.
-- **Body.** When the body is above all its targets (for example at the top of the image), the script uses the front view, where the eye looks down. In all other cases the body looks to the side that has more targets.
-- **Arms.** The Seer always has at least 3 arms.
-  - 1 target: the script adds one open hand and one hand with a magnifier.
-  - 2 targets: the script adds one hand with a magnifier. When the magnifier has no room, an open hand takes its place.
-  - 3 targets: the script adds one hand with a magnifier, when the magnifier has room.
-  - 4 or more targets: all hands point.
+- **Place.** The Seer goes to free space first (the page background, or padding), and the arms stay off text, when the arms do not become much longer. When there is no free space, the Seer can cover parts of the image that are not in a keep region. The Seer also goes a little to the side of its targets, so that each hand points down and to the side, not straight down, and no two hands that point lie on each other.
+- **Body.** The eye looks to the side where more hands point. When as many hands point to the left as to the right and the body is above all its targets, the script uses the front view, where the eye looks down.
+- **Arms.** The Seer always has at least 4 arms, and one hand holds a magnifier.
+  - 1 target: the script adds one hand with a magnifier and two open hands.
+  - 2 targets: the script adds one hand with a magnifier and one open hand.
+  - 3 targets: the script adds one hand with a magnifier.
+  - 4 or more targets: the script adds one hand with a magnifier, when the magnifier has room.
+- **Open hands.** An open hand has its palm up, beside the body. Two open hands can be on one side of the body or on the two sides.
 - **Arm shape.** Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
+- **Overlaps.** An arm and its hand are one layer, so an arm never goes under a hand and then comes out on top of it. The layer order hides as little of the hands as possible.
+- **Image size.** All of the Seer is in the result. When a part of the Seer leaves the image, the script makes the image larger on that side, fills the new space with the background color, and prints a note with the number of pixels.
 - **Pose.** The same input gives the same result. `--seed <n>` gives a different pose for the added hands.
 
 ## Options
@@ -58,6 +62,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 | `--target X,Y` | A point for a fingertip. Repeat it for more targets. |
 | `--keep X0,Y0,X1,Y1` | A region that the Seer must not cover. Repeat it for more regions. |
 | `--pad-left`, `--pad-right`, `--pad-top`, `--pad-bottom` `PX` | Add free space on one side of the image. Targets and keep regions stay in the pixels of the input image. |
+| `--no-expand` | Keep the size of the image when a part of the Seer leaves it. The script then only prints a warning. |
 | `--seed N` | Another random pose for the added hands. |
 | `--body-size PX` | Width of the body. The default is 30% of the image height (padding does not count), held between 100 and 140 px. |
 | `--body CX,CY` | Put the center of the body at this point. The default is `auto`. |
@@ -67,9 +72,16 @@ The caller is a person, or another skill or instruction that refers to this skil
 ## When there is no room
 
 - If the image has no free space near the targets, add padding. About 1.5 times the body width is sufficient.
-- The hands point down or to the side. They do not point up by more than 30 degrees. So free space above or beside a target helps most: add the padding at the top, the left, or the right, on the side nearest to the targets. Padding at the bottom helps only when the target is near the bottom edge.
+- The hands point down or to the side. They do not point up by more than 30 degrees. So free space above or beside a target helps most: add the padding at the top, the left, or the right, on the side nearest to the targets. Padding at the bottom helps when the targets are in the lower part of the image: the Seer can then sit beside the targets and point straight to the side.
 - If the script stops with a message that there is no room (for a hand, for the body, or for the added hands), add padding or use a larger capture.
-- If the script prints a warning that an arm leaves the image, add padding on that side.
+- If a part of the Seer leaves the image, you do not have to add padding: the script makes the image larger on that side. Add padding yourself when you want the Seer in a different place.
+
+## When an arm is long or lies on a keep region
+
+- An arm that points must be short. The script prints a warning when such an arm is longer than 3 body widths.
+- Do not use `--body` to move the Seer away from its targets. A Seer near its targets that covers a little of the other UI is better than a far Seer with long arms.
+- First remove the keep regions that are not necessary. Then try another `--seed`. Then add padding near the targets.
+- When the targets are far from each other, a long arm is correct. If it looks wrong, make one image for each target.
 
 ## Check the result
 
@@ -78,7 +90,9 @@ The caller is a person, or another skill or instruction that refers to this skil
 - The Seer does not cover a label that the reader needs to understand a target. If it does, add a keep region for that label and run the script again.
 - Each arm is one smooth piece and joins its hand with no visible line.
 - No arm goes across the body.
+- No arm that points is longer than about 3 body widths, unless the targets are far from each other.
 - It is clear at once which hands point. The added hands are close to the body on short arms.
-- Each added hand is whole and inside the image.
+- All of the Seer is inside the image: the body, each hand, and each arm.
+- Where two limbs overlap, no hand is cut by the arm of the other limb.
 
-If an added hand lies on a pointing arm, an arm is very long, or the pose looks stiff, try another `--seed`, more padding, or a `--body` place. Use `--body`, `--angle`, and `--body-size` only when the automatic result is wrong.
+If an added hand lies on a pointing arm or the pose looks stiff, try another `--seed` or more padding. Use `--body`, `--angle`, and `--body-size` only when the automatic result is wrong, and keep a `--body` place near the automatic place.

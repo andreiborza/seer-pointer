@@ -52,7 +52,7 @@ You need [uv](https://docs.astral.sh/uv/). The script installs its own dependenc
 ```bash
 uv run skills/seer-pointer/seer_point.py \
   --in examples/orders-input.png --out orders.png \
-  --target 672,164 --keep 596,150,664,178 --keep 596,66,652,90
+  --target 672,164 --keep 596,150,664,178 --keep 596,66,652,90 --seed 2
 ```
 
 This command makes the first image on this page.
@@ -69,6 +69,7 @@ Use `--target` and `--keep` more than once for more spots.
 | `--target X,Y` | A point for a fingertip. |
 | `--keep X0,Y0,X1,Y1` | A region that the Seer must not cover. |
 | `--pad-left`, `--pad-right`, `--pad-top`, `--pad-bottom` `PX` | Add free space on one side of the image. |
+| `--no-expand` | Keep the size of the image when a part of the Seer leaves it. |
 | `--seed N` | Another random pose for the hands that do not point. |
 | `--body-size PX` | Width of the body. The default is 30% of the image height, held between 100 and 140 px. |
 | `--body CX,CY` | Put the center of the body at this point. |
@@ -78,9 +79,13 @@ Use `--target` and `--keep` more than once for more spots.
 ## How the script places the Seer
 
 - The Seer goes to free space first (the page background, or padding), and the arms stay off text. When there is no free space, add padding.
-- When the body is above all its targets, the eye looks down. In all other cases the body looks to the side that has more targets.
-- The Seer always has at least 3 arms. With 1 target, it also holds an open hand and a magnifier. With 2 targets, it also holds a magnifier. With 3 targets, it also holds a magnifier when the magnifier has room. With 4 or more targets, all hands point.
+- The eye looks to the side where more hands point. When as many hands point to the left as to the right and the body is above all its targets, the eye looks down.
+- The Seer goes a little to the side of its targets, so that each hand points down and to the side, not straight down.
+- The script prints a warning when an arm that points is longer than 3 body widths. Then remove keep regions that are not necessary, or add padding near the targets. Do not move the Seer away with `--body`.
+- The Seer always has at least 4 arms, and one hand holds a magnifier. The other added hands are open hands: two with 1 target, one with 2 targets, none with 3 targets. An open hand has its palm up. With 4 or more targets, the Seer gets the magnifier when the magnifier has room.
 - Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
+- An arm and its hand are one layer. Where the arms overlap, the script picks the order that hides the least of the hands, so no hand is cut by another arm.
+- All of the Seer is in the result. When a part of the Seer leaves the image, the script makes the image larger on that side and prints a note. `--no-expand` keeps the size.
 - The same input gives the same result.
 
 ## Files
