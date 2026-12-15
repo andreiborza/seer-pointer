@@ -7,17 +7,16 @@ The body goes in free space. Each target gets a hand whose fingertip is on the
 target. A drawn arm (flat pink, black outline) connects each hand to the body.
 Each arm comes out from under the body with a black shadow and a dither.
 
-The Seer has at least 4 arms, and one hand holds a magnifier. The other hands with
-no target are open hands: two with 1 target, one with 2 targets, none with 3 targets.
-An open hand has its palm up.
-With 4 or more targets, the Seer gets the magnifier when the magnifier has room.
+The Seer has at least 4 arms. It always gets one hand with a magnifier and one open hand
+(palm up), on opposite sides of the body, and a hand with a wand with 1 target.
+A hand that the Seer does not need to have 4 hands is left out when it has no room.
 
 The body is body_b, which looks to the side where more hands point. It is body_a (front
 view, looks down) when no side has more hands and the body is above all its targets.
 
 Usage:
   uv run seer_point.py --in shot.png --out shot-seer.png --target 810,178 [--target X,Y ...]
-      [--keep X0,Y0,X1,Y1 ...] [--seed N] [--body auto|CX,CY] [--body-size PX] [--extras auto|none|open,magnifier]
+      [--keep X0,Y0,X1,Y1 ...] [--seed N] [--body auto|CX,CY] [--body-size PX] [--extras auto|none|open,magnifier,wand]
       [--pad-left PX] [--pad-right PX] [--pad-top PX] [--pad-bottom PX] [--angle DEG ...]
 """
 
@@ -53,6 +52,14 @@ BEND_FREE = 45.0  # degrees: an arm can turn this much at its wrist at no cost
 BEND_COST = 2.0  # in body widths: a short arm that comes down to its hand and turns 90 degrees at the wrist
 BEND_SHORT, BEND_LONG = 6.5, 8.5  # in arm widths: a shorter arm has the full cost, a longer arm makes a wide bend and has none
 BEND_LIMIT = 0.2  # with a sharper turn than this (as a part of 90 degrees), the script adds room behind the hand and tries again
+SHARP = 50.0  # degrees: an arm that turns more than this in the last 2.5 arm widths before its wrist gets wide bends
+ARM_BEND = (2.4, 2.0, 1.6, 1.3)  # in arm widths: the radius of those wide bends (the widest one that fits)
+FOREARM = 1.5  # in arm widths: such an arm runs straight for this length before its wrist
+HOOK = 1.15 * math.pi  # a bend that turns more than this is a hook or a loop
+HOOK_COST = 3.0  # in body widths for each radian over HOOK: a place of the body from which an arm must make a hook
+WIDE_MORE = 10.0  # in arm widths: wide bends are used when they make the arm no longer than this
+KINK_COST = (1.5, 3.0)  # in body widths: an arm that still turns over SHARP before its wrist, and for each radian over it
+OFF_COST = 2.0  # an arm outside the image counts this many times its length there
 LONG_ARM = 3.0  # in body widths: an arm that points and is longer than this gets a warning
 
 
@@ -228,6 +235,70 @@ def hose(points, end_tangent, lead):
     return pts, tang, np.concatenate([[0], seg.cumsum()])
 
 
+def ways(p0, h0, p1, h1, r):
+    """The shortest way from each start point p0 (direction h0) to p1 (direction h1) that turns no
+    tighter than the radius r: an arc, a straight piece, and an arc.
+
+    An arc that turns more than HOOK counts as a much longer way, so a way with no hook wins when
+    there is one. Gives back the data of the best way for each start point, as arrays."""
+    def perp(v):
+        return np.stack([-v[..., 1], v[..., 0]], -1)
+
+    p0, h0, p1, h1 = np.atleast_2d(np.asarray(p0, float)), np.asarray(h0, float), np.asarray(p1, float), np.asarray(h1, float)
+    a0, a1 = math.atan2(h0[1], h0[0]), math.atan2(h1[1], h1[0])
+    best = None
+    for s0, s1 in itertools.product((1, -1), repeat=2):
+        c0, c1 = p0 + s0 * r * perp(h0), np.broadcast_to(p1 + s1 * r * perp(h1), p0.shape)
+        gap = np.linalg.norm(c1 - c0, axis=1)
+        e = (c1 - c0) / np.maximum(gap, 1e-9)[:, None]
+        run = gap if s0 == s1 else np.sqrt(np.maximum(gap * gap - 4 * r * r, 0))
+        t = e if s0 == s1 else (run[:, None] * e + 2 * s0 * r * perp(e)) / np.maximum(gap, 1e-9)[:, None]
+        at = np.arctan2(t[:, 1], t[:, 0])
+        f0, f1 = (s0 * (at - a0)) % math.tau, (s1 * (a1 - at)) % math.tau
+        f0, f1 = np.where(f0 > math.tau - 1e-6, 0, f0), np.where(f1 > math.tau - 1e-6, 0, f1)
+        over = np.maximum(np.maximum(f0, f1) - HOOK, 0)
+        cost = np.where((gap > 1e-6) if s0 == s1 else (gap >= 2 * r), r * (f0 + f1) + run + over * r * 8, np.inf)
+        new = dict(cost=cost, over=over, f0=f0, f1=f1, s0=np.full(len(p0), float(s0)), s1=np.full(len(p0), float(s1)), c0=c0, c1=c1, at=at, t=t)
+        if best is None:
+            best = new
+        else:
+            m = cost < best['cost']
+            best = {k: np.where(m if v.ndim == 1 else m[:, None], new[k], v) for k, v in best.items()}
+    return best
+
+
+def bends(p0, h0, p1, h1, r, step):
+    """One way of ways(), as points: its cost, how much it is a hook (radians over HOOK), and the
+    points of the arc, the straight piece, and the arc."""
+    w = {k: v[0] for k, v in ways(p0, h0, p1, h1, r).items()}
+    perp_t = np.array([-w['t'][1], w['t'][0]])
+
+    def arc(c, sense, start, sweep):
+        a = start + sense * np.linspace(0, sweep, max(2, int(r * sweep / step) + 1))
+        return c + sense * r * np.stack([np.sin(a), -np.cos(a)], 1)
+
+    line = np.stack([w['c0'] - w['s0'] * r * perp_t, w['c1'] - w['s1'] * r * perp_t])
+    return w['cost'], w['over'], (arc(w['c0'], w['s0'], math.atan2(h0[1], h0[0]), w['f0']), line, arc(w['c1'], w['s1'], w['at'], w['f1']))
+
+
+def soften(pts, sigma, step):
+    """Sample a line of points at even steps and round it a little, so each bend starts and ends softly.
+    The two ends must be straight: they stay where they are."""
+    pts = pts[np.concatenate([[True], np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-6])]
+    s = np.concatenate([[0], np.linalg.norm(np.diff(pts, axis=0), axis=1).cumsum()])
+    t = np.linspace(0, s[-1], max(8, int(s[-1] / step) + 1))
+    p = np.stack([np.interp(t, s, pts[:, 0]), np.interp(t, s, pts[:, 1])], 1)
+    h = t[1] - t[0]
+    k = max(1, int(3 * sigma / h))
+    ker = np.exp(-0.5 * (np.arange(-k, k + 1) * h / sigma) ** 2)
+    ker /= ker.sum()
+    ext = np.concatenate([p[0] - unit(p[1] - p[0]) * h * np.arange(k, 0, -1)[:, None], p,
+                          p[-1] + unit(p[-1] - p[-2]) * h * np.arange(1, k + 1)[:, None]])
+    p = np.stack([np.convolve(ext[:, 0], ker, 'valid'), np.convolve(ext[:, 1], ker, 'valid')], 1)
+    der = np.gradient(p, axis=0)
+    return p, der / np.maximum(np.linalg.norm(der, axis=1, keepdims=True), 1e-9), np.concatenate([[0], np.linalg.norm(np.diff(p, axis=0), axis=1).cumsum()])
+
+
 def draw_arm(layer, pts, tang, arclen, w0, w1, outline, band_at, shadow, white, white_at):
     """Draw one arm along the sampled curve: black outline, pink fill, shadow band and dither at
     the root, and (when white_at is set) a patch of white dither.
@@ -313,28 +384,33 @@ def main():
     ap.add_argument('--body-size', type=float, help='body width in px (default: 30%% of the image height without padding, but 100 to 140 px when the image is high enough)')
     ap.add_argument('--keep', action='append', default=[], help='X0,Y0,X1,Y1 of a region the Seer must not cover (for example the text at a target)')
     ap.add_argument('--seed', type=int, help='another number gives another random pose of the hands with no target')
-    ap.add_argument('--extras', default='auto', help='the hands with no target: auto, none, or a list such as open,magnifier')
+    ap.add_argument('--extras', default='auto', help='the hands with no target: auto, none, or a list such as open,magnifier,wand')
     ap.add_argument('--pad-left', type=int, default=0)
     ap.add_argument('--pad-top', type=int, default=0)
     ap.add_argument('--pad-bottom', type=int, default=0)
     ap.add_argument('--pad-right', type=int, default=0)
     ap.add_argument('--no-expand', action='store_true', help='keep the size of the image when a part of the Seer leaves it (the default makes the image larger)')
     args = ap.parse_args()
-    turn, behind, body_w, finish = solve(args)
-    if turn > BEND_LIMIT and args.body == 'auto' and not args.no_expand:
-        # A short arm comes down to a hand that points to the side: it looks like a leg and a foot.
-        # With room behind the hand, the body can go there, and the arm comes into the hand from behind.
+    turn, kink, behind, body_w, finish = solve(args)
+    if (kink > 0 or turn > BEND_LIMIT) and args.body == 'auto' and not args.no_expand:
+        # The body is not behind a hand: a short arm comes down to a hand that points to the side
+        # (it looks like a leg and a foot), or an arm turns sharply before its wrist.
+        # With room behind the hand, the body can go there.
         room = [0, 0, 0, 0]  # left, top, right, bottom
-        room[(2 if behind[0] > 0 else 0) if abs(behind[0]) >= abs(behind[1]) else (3 if behind[1] > 0 else 1)] = int(body_w)
+        room[(2 if behind[0] > 0 else 0) if abs(behind[0]) >= abs(behind[1]) else (3 if behind[1] > 0 else 1)] = int(body_w * 1.3)
         again = solve(args, tuple(room))
-        if again[0] <= BEND_LIMIT:
-            finish = again[3]
+        if (again[1], again[0] > BEND_LIMIT) < (kink, turn > BEND_LIMIT):
+            kink, finish = again[1], again[4]
+    if kink > 0:
+        print('warning: an arm turns sharply at its wrist, because the body has no room behind that hand; add padding on that side'
+              + (', or do not use --body and --no-expand' if args.body != 'auto' or args.no_expand else ''), file=sys.stderr)
     finish()
 
 
 def solve(args, room=(0, 0, 0, 0)):
-    """Find the place and the pose of the Seer. Give back the sharpest turn of an arm at its wrist,
-    the direction behind that hand, the body width, and the function that draws the result.
+    """Find the place and the pose of the Seer. Give back the sharpest turn of a short arm at its
+    wrist, how much the worst arm still turns sharply before its wrist (0 for none), the direction
+    behind that hand, the body width, and the function that draws the result.
 
     room is free space that the script adds by itself (left, top, right, bottom). The part of it
     that the Seer does not use is cut off again."""
@@ -399,16 +475,21 @@ def solve(args, room=(0, 0, 0, 0)):
     elif args.extras != 'auto':
         kinds = [k.strip() for k in args.extras.split(',')]
     else:
-        # One magnifier, and open hands until the Seer has MIN_ARMS hands.
-        kinds = list(rng.permutation(['magnifier'] + ['open'] * max(0, MIN_ARMS - len(targets) - 1)))
-    # A Seer that has MIN_ARMS hands that point gets the magnifier only when there is room for it.
-    optional = args.extras == 'auto' and len(targets) >= MIN_ARMS
+        # One magnifier and one open hand always, and hands with a wand until the Seer has MIN_ARMS hands.
+        kinds = list(rng.permutation(['magnifier', 'open'] + ['wand'] * max(0, MIN_ARMS - len(targets) - 2)))
+    # The hands that the Seer needs to have MIN_ARMS hands must fit. A hand more than that is left
+    # out when it has no room: first the open hand, then the magnifier.
+    need = max(0, MIN_ARMS - len(targets)) if args.extras == 'auto' else len(kinds)
+    by_rank = sorted(range(len(kinds)), key=lambda k: kinds[k] != 'magnifier')
+    fallbacks = [sorted(by_rank[:m]) for m in range(len(kinds) - 1, need - 1, -1)]
     # Tilt (degrees, fingers or lens up), distance from the body and height, for each hand.
     jitter = [dict(open=(rng.uniform(-6, 14), rng.uniform(0.6, 1.1), rng.uniform(-0.05, 0.18)),
                    magnifier=(rng.uniform(10, 30), rng.uniform(0.55, 0.75), rng.uniform(0.08, 0.22))) for _ in kinds]
     tie = int(rng.choice([-1, 1]))
     wobble = [rng.choice([-1.0, 1.0]) * rng.uniform(0.5, 1.0) for _ in targets]
     dither = [(rng.random() < 0.6, rng.uniform(0.35, 0.65), rng.uniform(0, math.tau)) for _ in range(len(targets) + len(kinds))]
+    for jit in jitter:  # last, so the other poses of a seed stay as they were
+        jit['wand'] = (rng.uniform(-14, 4), rng.uniform(0.8, 1.2), rng.uniform(-0.12, 0.06))
 
     def on_body(pts, c, bottom, margin):
         """True for points on the body (a triangle with its tip at the top)."""
@@ -419,11 +500,11 @@ def solve(args, room=(0, 0, 0, 0)):
     def extra_geom(kind, sd, c, bottom, lower, jit, stack):
         tilt, gap, rise = jit[kind]
         # The second hand on one side goes lower and further out, so the two arms nest.
-        gap, rise = (gap + 0.6 * stack, rise - 0.5 * stack) if kind == 'open' else (gap + 0.15 * stack, rise + 0.4 * stack)
+        gap, rise = (gap + 0.6 * stack, rise - 0.5 * stack) if kind != 'magnifier' else (gap + 0.15 * stack, rise + 0.4 * stack)
         pt = part[f'hand_{kind}_' + ('left' if sd < 0 else 'right')]
-        angle = -sd * math.radians(tilt)  # fingers (or lens) up by the tilt
-        if kind == 'open':
-            # Palm up beside the body, the wrist at about the height of the base (as in the art).
+        angle = -sd * math.radians(tilt)  # fingers (or lens, or wand) up by the tilt
+        if kind != 'magnifier':
+            # Palm up, or wand up, beside the body, the wrist at about the height of the base (as in the art).
             wrist = np.array([c[0] + sd * (body_w / 2 + arm_w * gap), bottom - body_h * rise + body_h * lower])
         else:
             # Beside the body and a little below its base, the lens away from the body. So it
@@ -437,51 +518,68 @@ def solve(args, room=(0, 0, 0, 0)):
             return [(0.0, [])]
         origin = np.array([c[0], bottom + body_h * 0.25])
         lines = [origin + (hd['pts'].mean(0) - origin) * np.linspace(0, 1, 12)[:, None] for hd in hands]
-        # Each hand with no target goes to the side with fewer arms, so the Seer is in balance.
         left = sum(t[0] < c[0] for t in targets)
-        count, balanced = {-1: left, 1: len(targets) - left}, []
-        for _ in kinds:
-            sd = -1 if count[-1] < count[1] else 1 if count[1] < count[-1] else -balanced[-1] if balanced else tie
-            balanced.append(sd)
-            count[sd] += 1
-        # Other ways to place them, each with a cost: first the ways that keep the Seer in balance
-        # (the real arms decide later which way is best). One side holds 2 of these hands at most.
-        def lopsided(combo):
-            return abs(left + combo.count(-1) - (len(targets) - left) - combo.count(1))
 
-        combos = [cb for cb in itertools.product((-1, 1), repeat=len(kinds)) if max(cb.count(-1), cb.count(1)) <= 2]
-        combos.sort(key=lambda cb: (lopsided(cb), cb != tuple(balanced)))
-        # On one side, an open hand is the upper hand and the magnifier is the lower one.
-        order = sorted(range(len(kinds)), key=lambda k: kinds[k] != 'open')
-        found = []
-        for rank, combo in enumerate(combos):
-            for lower in (0.0, 0.25):
-                for off_arms in (True, False):
-                    others = [hd['pts'] for hd in hands] + (lines if off_arms else [])
-                    cost, placed, seen = (rank * 0.3 + lower * 1.0 + (not off_arms) * 0.2) * body_w, [], {-1: 0, 1: 0}
-                    for k in order:
-                        sd, stack = combo[k], seen[combo[k]]
-                        seen[sd] += 1
-                        # The lower hand of a side goes down in steps until it is clear of the upper one.
-                        for nudge in (0.0, 0.2, 0.4, 0.6) if stack else (0.0,):
-                            g = extra_geom(kinds[k], sd, c, bottom, lower, jitter[k], stack and stack + nudge)
-                            pts = g['pts']
-                            xs, ys = pts[:, 0].astype(int), pts[:, 1].astype(int)
-                            if xs.min() < 0 or ys.min() < 0 or xs.max() >= w or ys.max() >= h or keep[ys, xs].any():
-                                continue
-                            if on_body(pts, c, bottom, -arm_w * 0.2).any():
-                                continue
-                            if any(np.linalg.norm(pts[:, None] - q[None], axis=-1).min() < arm_w for q in others + [p['pts'] for p in placed]):
-                                continue
-                            break
+        def fits(use):
+            """The ways to place the hands kinds[k] for k in use, each with a cost."""
+            if not use:
+                return [(0.0, [])]
+            # Each hand with no target goes to the side with fewer arms, so the Seer is in balance.
+            count, balanced = {-1: left, 1: len(targets) - left}, []
+            for _ in use:
+                sd = -1 if count[-1] < count[1] else 1 if count[1] < count[-1] else -balanced[-1] if balanced else tie
+                balanced.append(sd)
+                count[sd] += 1
+            # Other ways to place them, each with a cost: first the ways that keep the Seer in balance
+            # (the real arms decide later which way is best). One side holds 2 of these hands at most,
+            # and no side holds a magnifier and an open hand.
+            def lopsided(combo):
+                return abs(left + combo.count(-1) - (len(targets) - left) - combo.count(1))
+
+            def sides(cb, kind):
+                return {sd for j, sd in enumerate(cb) if kinds[use[j]] == kind}
+
+            combos = [cb for cb in itertools.product((-1, 1), repeat=len(use))
+                      if max(cb.count(-1), cb.count(1)) <= 2 and not sides(cb, 'magnifier') & sides(cb, 'open')]
+            combos.sort(key=lambda cb: (lopsided(cb), cb != tuple(balanced)))
+            # On one side, the hand with the wand is the upper hand and the magnifier is the lower one.
+            order = sorted(range(len(use)), key=lambda j: ('wand', 'open', 'magnifier').index(kinds[use[j]]))
+            found = []
+            for rank, combo in enumerate(combos):
+                for lower in (0.0, 0.25):
+                    for off_arms in (True, False):
+                        others = [hd['pts'] for hd in hands] + (lines if off_arms else [])
+                        cost, placed, seen = (rank * 0.3 + lower * 1.0 + (not off_arms) * 0.2) * body_w, [], {-1: 0, 1: 0}
+                        for j in order:
+                            k, sd, stack = use[j], combo[j], seen[combo[j]]
+                            seen[sd] += 1
+                            # The lower hand of a side goes down in steps until it is clear of the upper one.
+                            for nudge in (0.0, 0.2, 0.4, 0.6) if stack else (0.0,):
+                                g = extra_geom(kinds[k], sd, c, bottom, lower, jitter[k], stack and stack + nudge)
+                                pts = g['pts']
+                                xs, ys = pts[:, 0].astype(int), pts[:, 1].astype(int)
+                                if xs.min() < 0 or ys.min() < 0 or xs.max() >= w or ys.max() >= h or keep[ys, xs].any():
+                                    continue
+                                if on_body(pts, c, bottom, -arm_w * 0.2).any():
+                                    continue
+                                if any(np.linalg.norm(pts[:, None] - q[None], axis=-1).min() < arm_w for q in others + [p['pts'] for p in placed]):
+                                    continue
+                                break
+                            else:
+                                break
+                            placed.append(g)
+                            cost += ui[ys, xs].mean() * body_w * UI_COST[2]
                         else:
+                            found.append((cost, placed))
                             break
-                        placed.append(g)
-                        cost += ui[ys, xs].mean() * body_w * UI_COST[2]
-                    else:
-                        found.append((cost, placed))
-                        break
-        return sorted(found, key=lambda f: f[0])[:4] or ([(body_w * 0.5, [])] if optional else None)
+            return found
+
+        found = fits(list(range(len(kinds))))
+        for use in fallbacks:
+            if found:
+                break
+            found = [(cost + body_w * 2.0 * (len(kinds) - len(use)), placed) for cost, placed in fits(use)]
+        return sorted(found, key=lambda f: f[0])[:4] or None
 
     def choose_layout():
         """Pick the body center and one hand angle per target.
@@ -537,8 +635,26 @@ def solve(args, room=(0, 0, 0, 0)):
         if not centers:
             raise SystemExit('No room for the body outside the keep regions. Capture a larger region or add padding.')
 
+        # A place of the body from which an arm can only come into its hand with a hook (the hand
+        # points at the body, or it is very near) costs more: how much, for each place and each hand.
+        spots = np.array(centers)
+        base = spots[:, 1] + body_h / 2
+        depth = base + 0.1 * body_h + arm_w * 0.3
+        bend, down = arm_w * ARM_BEND[1], np.array([0.0, 1.0])
+        snag = []
+        for opts in options:
+            rows = []
+            for g in opts:
+                fore = g['wrist'] - g['arrive'] * arm_w * FOREARM
+                direct = ways(np.stack([spots[:, 0], depth], 1), down, fore, g['arrive'], bend)['over']
+                # A hand beside or above the base: the arm comes up beside the body.
+                sd = np.where(g['wrist'][0] >= spots[:, 0], 1.0, -1.0)
+                around = ways(np.stack([spots[:, 0] + sd * (body_w / 2 + arm_w * 1.2), depth], 1), -down, fore, g['arrive'], bend)['over']
+                rows.append(np.where(g['wrist'][1] < base - arm_w, around, direct))
+            snag.append(rows)
+
         ranked, first = [], []
-        for c in centers:
+        for spot, c in enumerate(centers):
             x0, y0 = c[0] - body_w / 2, c[1] - body_h / 2
             bottom = y0 + body_h
             root = np.array([c[0], bottom])
@@ -569,6 +685,7 @@ def solve(args, room=(0, 0, 0, 0)):
                         arm += late_turn(root, wrist, g['arrive']) * body_w * BEND_COST
                     # An arm that does not come from behind the hand must make a wide turn to get there.
                     arm += (1 - come @ g['arrive'] / max(np.linalg.norm(come), 1e-6)) * hand_len
+                    arm += float(snag[len(costs)][a][spot]) * body_w * HOOK_COST
                     # The straight way to the wrist stands in for the arm: it must not go across a
                     # keep region, and it should go across little UI.
                     line = wrist - come * np.linspace(0.1, 0.9, 12)[:, None]
@@ -651,6 +768,61 @@ def solve(args, room=(0, 0, 0, 0)):
             sy = edge[cols].min() - ARM_W * 0.7  # under the body over the full width of the arm
             roots.append(body_origin + np.array([sx, sy]) * scale)
 
+        def sharp(cv, d):
+            """How much the arm turns over SHARP in the last 2.5 arm widths before its wrist, in radians."""
+            _, tang, arclen = cv[:3]
+            at = [min(int(np.searchsorted(arclen, arclen[-1] - k * arm_w)), len(tang) - 1) for k in (1.5, 2.5)]
+            return max(0.0, math.acos(max(-1.0, min(1.0, min(float(tang[j] @ d) for j in at)))) - math.radians(SHARP))
+
+        def wide_curve(i, root, drop, wob):
+            """An arm with no sharp turn: straight down out of the base, wide bends, and a straight
+            forearm into the wrist. So the arm comes into its hand from behind."""
+            end, d = ends[i], dirs[i]
+            down = np.array([0.0, 1.0])
+            fore = end - d * arm_w * FOREARM
+            side = 1.0 if end[0] >= root[0] else -1.0
+            step = max(1.0, arm_w * 0.1)
+            out, depth = drop, bottom + 0.1 * body_h + drop + arm_w * 0.3
+            for _ in range(12):
+                start = np.array([root[0], depth])
+                poses = [(start, down)]
+                if (end - d * tail)[1] < bottom - arm_w:
+                    # The hand is beside or above the base: a round U under the base, out past the
+                    # body's side, and up beside it. Higher hands rise closer to the body, so the arms nest.
+                    edge_x = body_right if side > 0 else body_left
+                    poses.append((np.array([edge_x + side * (arm_w * 1.2 + out), depth]), -down))
+                poses.append((fore, d))
+                parts, hook = [np.stack([root, start])], 0.0
+                for k in range(len(poses) - 1):
+                    (p0, h0), (p1, h1) = poses[k], poses[k + 1]
+                    # The widest bends that do not make the way much longer.
+                    found = [bends(p0, h0, p1, h1, arm_w * r, step) for r in ARM_BEND]
+                    _, over, (arc0, line, arc1) = next(f for f in found if f[0] <= found[-1][0] * 1.15 + arm_w)
+                    hook = max(hook, float(over))
+                    span = line[1] - line[0]
+                    reach = np.linalg.norm(span)
+                    u = np.linspace(0, 1, max(2, int(reach / step) + 1))
+                    straight = line[0] + span * u[:, None]
+                    if k == len(poses) - 2 and reach > arm_w * 6:
+                        # A long straight piece gets waves from side to side.
+                        waves = 1 if reach < arm_w * 10 else 2 if reach < arm_w * 22 else 3
+                        amp = min(reach * 0.12, arm_w * 2) * (0.6 if waves == 1 else 0.9) * (wobble[i] if wob is None else wob)
+                        fade = np.clip(np.minimum(u, 1 - u) / 0.2, 0, 1)
+                        straight = straight + np.array([-span[1], span[0]]) / reach * (amp * np.sin(math.pi * waves * u) * fade * fade * (3 - 2 * fade))[:, None]
+                    parts += [arc0, straight, arc1]
+                parts.append(np.stack([fore, end]))
+                pts, tang, arclen = soften(np.concatenate(parts), arm_w * 0.35, step)
+                # After it is one margin below the base, the arm must stay clear of the body.
+                below = np.nonzero(pts[:, 1] > bottom + clear / 2)[0]
+                rest = pts[below[0]:] if len(below) else pts[:0]
+                xs = np.clip(rest[:, 0].astype(int), 0, body_zone.shape[1] - 1)
+                ys = np.clip(rest[:, 1].astype(int), 0, body_zone.shape[0] - 1)
+                if not body_zone[ys, xs].any():
+                    break
+                out += arm_w * 0.6
+                depth += arm_w * 0.4
+            return pts, tang, arclen, hook
+
         def arm_curve(i, root, drop, wob=None):
             """Down out of the base, then (for hands at or above the base) out past the body's side, then into the wrist."""
             end, d = ends[i], dirs[i]
@@ -694,8 +866,16 @@ def solve(args, room=(0, 0, 0, 0)):
                 exit_pt = exit_pt + down * arm_w * 0.4
             k = 12
             line = bend_end + d * (np.arange(1, k + 1)[:, None] / k) * tail
-            return (np.concatenate([pts, line]), np.concatenate([tang, np.repeat(d[None], k, 0)]),
-                    np.concatenate([arclen, arclen[-1] + np.arange(1, k + 1) / k * tail]))
+            cv = (np.concatenate([pts, line]), np.concatenate([tang, np.repeat(d[None], k, 0)]),
+                  np.concatenate([arclen, arclen[-1] + np.arange(1, k + 1) / k * tail]))
+            if i >= len(hands) or not sharp(cv, d):
+                return cv + (0.0,)
+            # An arm must not turn sharply before its wrist: it gets wide bends, when these make
+            # no hook or loop and do not make the arm much longer.
+            wide = wide_curve(i, root, drop, wob)
+            if wide[3] == 0 and wide[2][-1] <= cv[2][-1] + arm_w * WIDE_MORE:
+                return wide[:3] + (sharp(wide, d),)
+            return cv + (sharp(cv, d),)
 
         # Arms to higher hands leave the base with a shorter drop, so the arms nest and do not cross.
         # Give each hand a root and a drop depth so the arms stay furthest apart (no crossing).
@@ -763,30 +943,43 @@ def solve(args, room=(0, 0, 0, 0)):
         for i, j in itertools.permutations(range(n), 2):
             dist = np.linalg.norm(curves[i][0][::4, None] - limbs[j]['pts'][None], axis=-1)
             on_hand += int((dist.min(1) < arm_w).sum())
-        off = sum(int(((cv[0] < arm_w / 2).any(1) | (cv[0][:, 0] > shot.width - arm_w / 2) | (cv[0][:, 1] > shot.height - arm_w / 2)).sum()) for cv in curves)
+        # The length of the arms that is outside the image. The image gets larger there, so this is
+        # a cost. It is a hard rule when the image must keep its size.
+        off = 0.0
+        for cv, _, al, _ in curves:
+            outside = (cv < arm_w / 2).any(1) | (cv[:, 0] > shot.width - arm_w / 2) | (cv[:, 1] > shot.height - arm_w / 2)
+            off += float((np.diff(al) * outside[1:]).sum())
         length = sum(cv[2][-1] for cv in curves)
         overlap = 0 if n == 1 or n > BODY_SLOTS else overlap
         # An arm that arcs over the top of the body looks wrong, too.
-        for cv, _, _ in curves:
+        for cv, *_ in curves:
             overlap += int(((cv[:, 0] > body_left - arm_w) & (cv[:, 0] < body_right + arm_w) & (cv[:, 1] < body_origin[1] + bh * 0.5)).sum())
         # Arms should not cover a keep region either (a strong cost, but not a hard rule).
         keep_hits, ui_len = 0, 0.0
-        for cv, _, al in curves:
+        for cv, _, al, _ in curves:
             hits, share = covers(cv)
             keep_hits += hits
             ui_len += share * al[-1]
-        score = (off, length + ui_len * UI_COST[4] + layout_cost + keep_hits * arm_w * 0.5 + crossings * arm_w * 3 + overlap * arm_w * 0.1 + on_hand * arm_w * 2.5)
-        return score, dict(limbs=limbs, curves=curves, body=body, body_origin=body_origin, body_size=(bw, bh), hands=len(hands))
+        # An arm that still turns sharply before its wrist.
+        hooks = [curves[i][3] for i in range(len(hands))]
+        score = (off if args.no_expand else 0.0, length + off * OFF_COST + ui_len * UI_COST[4] + layout_cost + keep_hits * arm_w * 0.5
+                 + crossings * arm_w * 3 + overlap * arm_w * 0.1 + on_hand * arm_w * 2.5 + sum(KINK_COST[0] + k * KINK_COST[1] for k in hooks if k > 0) * body_w)
+        return score, dict(limbs=limbs, curves=curves, body=body, body_origin=body_origin, body_size=(bw, bh), hands=len(hands), hooks=hooks)
 
     _, st = min((plan(*cand) for cand in choose_layout()), key=lambda r: r[0])
     limbs, curves = st['limbs'], st['curves']
     # The sharpest turn at a wrist, for the arms that go down to a hand that points.
     base_y = st['body_origin'][1] + st['body_size'][1]
     turns = [late_turn(curves[i][0][0], curves[i][0][-1], limbs[i]['arrive']) if curves[i][0][-1][1] >= base_y - arm_w else 0.0 for i in range(st['hands'])]
-    worst = int(np.argmax(turns))
+    worst = int(np.argmax(st['hooks'])) if max(st['hooks']) > 0 else int(np.argmax(turns))
 
     def finish():
         nonlocal shot, limbs, curves
+        have = [g['kind'] for g in limbs[st['hands']:]]
+        for kind in sorted(set(kinds)):
+            if kinds.count(kind) > have.count(kind):
+                print(f"warning: the Seer has no {dict(open='open hand', wand='wand').get(kind, 'magnifier')}, because there is no room for it next to the body; "
+                      'add padding to get it', file=sys.stderr)
 
         # All of the Seer must be in the result: the image gets larger on a side where a part leaves it.
         lo = np.minimum.reduce([st['body_origin']] + [cv[0].min(0) - arm_w / 2 for cv in curves] + [g['pts'].min(0) for g in limbs])
@@ -799,7 +992,7 @@ def solve(args, room=(0, 0, 0, 0)):
         elif more.any():
             shot = pad(shot, more[0], more[2], more[1], more[3])
             shift = more[:2].astype(float)
-            curves = [(pts + shift, tang, arclen) for pts, tang, arclen in curves]
+            curves = [(pts + shift, tang, arclen, hook) for pts, tang, arclen, hook in curves]
             limbs = [dict(g, at=g['at'] + shift) for g in limbs]
         body_layer = Image.new('RGBA', shot.size)
         place(body_layer, st['body'].img, scale, 0.0, np.zeros(2), st['body_origin'] + shift)
@@ -827,7 +1020,7 @@ def solve(args, room=(0, 0, 0, 0)):
 
         arms, hands_on = [], []
         for i in range(n):
-            pts, tang, arclen = curves[i]
+            pts, tang, arclen, _ = curves[i]
             g = limbs[i]
             if i < st['hands'] and arclen[-1] > body_w * LONG_ARM:
                 print(f'warning: the arm to target {i + 1} is long ({arclen[-1] / body_w:.1f} body widths); a Seer near its targets looks better: '
@@ -882,7 +1075,7 @@ def solve(args, room=(0, 0, 0, 0)):
         out.convert('RGB').save(args.out)
         print(args.out)
 
-    return turns[worst], -np.asarray(limbs[worst]['arrive']), body_w, finish
+    return max(turns), max(st['hooks']), -np.asarray(limbs[worst]['arrive']), body_w, finish
 
 if __name__ == '__main__':
     main()

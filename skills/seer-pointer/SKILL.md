@@ -44,14 +44,14 @@ The caller is a person, or another skill or instruction that refers to this skil
 
 - **Place.** The Seer goes to free space first (the page background, or padding), and the arms stay off text, when the arms do not become much longer. When there is no free space, the Seer can cover parts of the image that are not in a keep region. The Seer also goes a little to the side of its targets, so that each hand points down and to the side, not straight down, and no two hands that point lie on each other.
 - **Body.** The eye looks to the side where more hands point. When as many hands point to the left as to the right and the body is above all its targets, the script uses the front view, where the eye looks down.
-- **Arms.** The Seer always has at least 4 arms, and one hand holds a magnifier.
-  - 1 target: the script adds one hand with a magnifier and two open hands.
-  - 2 targets: the script adds one hand with a magnifier and one open hand.
-  - 3 targets: the script adds one hand with a magnifier.
-  - 4 or more targets: the script adds one hand with a magnifier, when the magnifier has room.
-- **Open hands.** An open hand has its palm up, beside the body. Two open hands can be on one side of the body or on the two sides.
+- **Arms.** The Seer always has at least 4 arms. It always gets one hand with a magnifier and one open hand, on opposite sides of the body.
+  - 1 target: the script adds one hand with a magnifier, one open hand, and one hand with a wand.
+  - 2 or more targets: the script adds one hand with a magnifier and one open hand.
+  - With 3 or more targets, the Seer has 4 hands or more without these two. Then a hand that has no room is left out (first the open hand), and the script prints a warning.
+- **Open hand and wand.** The open hand has its palm up, beside the body. The hand with the wand holds the wand up beside the body, with sparkles at the tip.
 - **Arm shape.** Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
-- **Wrist.** An arm comes into its hand from behind. A short arm that comes down to a hand and turns about 90 degrees at the wrist looks like a leg and a foot, so the script moves the body behind the hand. When there is no room there, the script adds room on that side of the image and finds the place again (this run takes about twice as long).
+- **Wrist.** An arm comes into its hand from behind. An arm that would turn sharply before its wrist (more than about 50 degrees) is drawn with wide bends and a straight forearm, when this makes no loop and does not make the arm much longer.
+- **Room behind a hand.** When an arm still turns sharply at its wrist (a short arm then looks like a leg and a foot), the script adds room behind that hand on that side of the image and finds the place again. This run takes about twice as long. If the sharp turn stays, the script prints a warning.
 - **Overlaps.** An arm and its hand are one layer, so an arm never goes under a hand and then comes out on top of it. The layer order hides as little of the hands as possible.
 - **Image size.** All of the Seer is in the result. When a part of the Seer leaves the image, or when the Seer needs room behind a hand, the script makes the image larger on that side, fills the new space with the background color, and prints a note with the number of pixels.
 - **Pose.** The same input gives the same result. `--seed <n>` gives a different pose for the added hands.
@@ -68,7 +68,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 | `--body-size PX` | Width of the body. The default is 30% of the image height (padding does not count), held between 100 and 140 px. |
 | `--body CX,CY` | Put the center of the body at this point. The default is `auto`. |
 | `--angle DEG` | Direction of the hand for a target (0 is right, 90 is down). One value for each target, in the order of the targets. |
-| `--extras auto\|none\|open,magnifier` | Set the added hands by hand. `none` adds no hands. |
+| `--extras auto\|none\|open,magnifier,wand` | Set the added hands by hand: a list of `open`, `magnifier`, and `wand`. `none` adds no hands. |
 
 ## When there is no room
 
@@ -91,7 +91,8 @@ The caller is a person, or another skill or instruction that refers to this skil
 - The Seer does not cover a label that the reader needs to understand a target. If it does, add a keep region for that label and run the script again.
 - Each arm is one smooth piece and joins its hand with no visible line.
 - No arm goes across the body.
-- No short arm turns about 90 degrees at its wrist (a leg and a foot). If one does, add padding on the side behind that hand, or remove `--no-expand` and `--body`.
+- No arm turns sharply at its wrist (a short arm then looks like a leg and a foot). If the script prints a warning about a sharp turn, add padding on the side behind that hand, or remove `--no-expand` and `--body`.
+- The Seer has one magnifier and one open hand, on opposite sides of the body. If the script prints a warning that one has no room, add padding next to the body.
 - No arm that points is longer than about 3 body widths, unless the targets are far from each other.
 - It is clear at once which hands point. The added hands are close to the body on short arms.
 - All of the Seer is inside the image: the body, each hand, and each arm.

@@ -166,5 +166,43 @@
     ],
     "px_per_unit": 8,
     "mirrored": true
+  },
+  "hand_wand_right": {
+    "png": "hand_wand_right.png",
+    "size": [
+      451,
+      548
+    ],
+    "px_per_unit": 8,
+    "wrist": {
+      "at": [
+        60.0,
+        507.9
+      ],
+      "dir_into_arm": [
+        -0.558,
+        0.83
+      ],
+      "arm_width": 116.0
+    }
+  },
+  "hand_wand_left": {
+    "png": "hand_wand_left.png",
+    "size": [
+      451,
+      548
+    ],
+    "px_per_unit": 8,
+    "wrist": {
+      "at": [
+        391.0,
+        507.9
+      ],
+      "dir_into_arm": [
+        0.558,
+        0.83
+      ],
+      "arm_width": 116.0
+    }
   }
 }
