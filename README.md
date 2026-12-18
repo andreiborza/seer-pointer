@@ -82,7 +82,7 @@ Use `--target` and `--keep` more than once for more spots.
 - The eye looks to the side where more hands point. When as many hands point to the left as to the right and the body is above all its targets, the eye looks down.
 - The Seer goes a little to the side of its targets, so that each hand points down and to the side, not straight down.
 - The script prints a warning when an arm that points is longer than 3 body widths. Then remove keep regions that are not necessary, or add padding near the targets. Do not move the Seer away with `--body`.
-- The Seer always has at least 4 arms. It always gets one hand with a magnifier and one open hand (palm up), on opposite sides of the body, and a hand with a wand with 1 target. With 3 or more targets, a hand that has no room is left out, and the script prints a warning.
+- The Seer always has at least 4 arms. It always gets one hand with a magnifier and one open hand (palm up), on opposite sides of the body, and a hand with a wand with 1 target. The magnifier goes to the side where more hands point, when it has room there. With 3 or more targets, a hand that has no room is left out, and the script prints a warning.
 - Each arm goes straight down out of the base and then turns to its hand. A long arm has waves.
 - An arm comes into its hand from behind. An arm that would turn sharply before its wrist is drawn with wide bends and a straight forearm, when this makes no loop and does not make the arm much longer.
 - When an arm still turns sharply at its wrist (a short arm then looks like a leg and a foot), the script adds room behind that hand on that side of the image. If the sharp turn stays, the script prints a warning.

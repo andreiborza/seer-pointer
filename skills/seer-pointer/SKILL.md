@@ -44,7 +44,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 
 - **Place.** The Seer goes to free space first (the page background, or padding), and the arms stay off text, when the arms do not become much longer. When there is no free space, the Seer can cover parts of the image that are not in a keep region. The Seer also goes a little to the side of its targets, so that each hand points down and to the side, not straight down, and no two hands that point lie on each other.
 - **Body.** The eye looks to the side where more hands point. When as many hands point to the left as to the right and the body is above all its targets, the script uses the front view, where the eye looks down.
-- **Arms.** The Seer always has at least 4 arms. It always gets one hand with a magnifier and one open hand, on opposite sides of the body.
+- **Arms.** The Seer always has at least 4 arms. It always gets one hand with a magnifier and one open hand, on opposite sides of the body. The magnifier goes to the side where more hands point. It goes to the other side only when it has no room there.
   - 1 target: the script adds one hand with a magnifier, one open hand, and one hand with a wand.
   - 2 or more targets: the script adds one hand with a magnifier and one open hand.
   - With 3 or more targets, the Seer has 4 hands or more without these two. Then a hand that has no room is left out (first the open hand), and the script prints a warning.
@@ -92,7 +92,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 - Each arm is one smooth piece and joins its hand with no visible line.
 - No arm goes across the body.
 - No arm turns sharply at its wrist (a short arm then looks like a leg and a foot). If the script prints a warning about a sharp turn, add padding on the side behind that hand, or remove `--no-expand` and `--body`.
-- The Seer has one magnifier and one open hand, on opposite sides of the body. If the script prints a warning that one has no room, add padding next to the body.
+- The Seer has one magnifier and one open hand, on opposite sides of the body. The magnifier is on the side where more hands point, unless it has no room there. If the script prints a warning that one has no room, add padding next to the body.
 - No arm that points is longer than about 3 body widths, unless the targets are far from each other.
 - It is clear at once which hands point. The added hands are close to the body on short arms.
 - All of the Seer is inside the image: the body, each hand, and each arm.

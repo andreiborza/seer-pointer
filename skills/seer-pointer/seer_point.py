@@ -8,7 +8,8 @@ target. A drawn arm (flat pink, black outline) connects each hand to the body.
 Each arm comes out from under the body with a black shadow and a dither.
 
 The Seer has at least 4 arms. It always gets one hand with a magnifier and one open hand
-(palm up), on opposite sides of the body, and a hand with a wand with 1 target.
+(palm up), on opposite sides of the body, and a hand with a wand with 1 target. The
+magnifier goes to the side where more hands point, when it has room there.
 A hand that the Seer does not need to have 4 hands is left out when it has no room.
 
 The body is body_b, which looks to the side where more hands point. It is body_a (front
@@ -59,6 +60,7 @@ HOOK = 1.15 * math.pi  # a bend that turns more than this is a hook or a loop
 HOOK_COST = 3.0  # in body widths for each radian over HOOK: a place of the body from which an arm must make a hook
 WIDE_MORE = 10.0  # in arm widths: wide bends are used when they make the arm no longer than this
 KINK_COST = (1.5, 3.0)  # in body widths: an arm that still turns over SHARP before its wrist, and for each radian over it
+LENS_COST = 3.0  # a magnifier on the side where fewer hands point costs this many body widths
 OFF_COST = 2.0  # an arm outside the image counts this many times its length there
 LONG_ARM = 3.0  # in body widths: an arm that points and is longer than this gets a warning
 
@@ -513,12 +515,22 @@ def solve(args, room=(0, 0, 0, 0)):
         return dict(part=pt, angle=angle, anchor=pt.wrist, at=wrist, wrist=wrist, arrive=rot(angle) @ -pt.wrist_dir,
                     pts=to_image(pt, pt.cover, pt.wrist, wrist, angle), kind=kind)
 
+    def point_sides(c, hands):
+        """The side that each hand points to: -1 is left, 1 is right, 0 is no side.
+
+        A hand counts for the side of the body that its target is on. For a target under or over
+        the body, the direction of the finger decides, and a finger that points nearly straight
+        down counts for no side."""
+        return [int(np.sign(t[0] - c[0])) if abs(t[0] - c[0]) > body_w * 0.3
+                else int(np.sign(g['side'])) if abs(g['side']) > 0.35 else 0 for g, t in zip(hands, targets)]
+
     def extras_fit(c, bottom, hands):
         if not kinds:
             return [(0.0, [])]
         origin = np.array([c[0], bottom + body_h * 0.25])
         lines = [origin + (hd['pts'].mean(0) - origin) * np.linspace(0, 1, 12)[:, None] for hd in hands]
         left = sum(t[0] < c[0] for t in targets)
+        busy = int(np.sign(sum(point_sides(c, hands))))  # the side where more hands point
 
         def fits(use):
             """The ways to place the hands kinds[k] for k in use, each with a cost."""
@@ -546,16 +558,21 @@ def solve(args, room=(0, 0, 0, 0)):
             order = sorted(range(len(use)), key=lambda j: ('wand', 'open', 'magnifier').index(kinds[use[j]]))
             found = []
             for rank, combo in enumerate(combos):
+                lens_cost = LENS_COST if busy and -busy in sides(combo, 'magnifier') else 0.0
                 for lower in (0.0, 0.25):
                     for off_arms in (True, False):
                         others = [hd['pts'] for hd in hands] + (lines if off_arms else [])
-                        cost, placed, seen = (rank * 0.3 + lower * 1.0 + (not off_arms) * 0.2) * body_w, [], {-1: 0, 1: 0}
+                        cost, placed, seen = (rank * 0.3 + lens_cost + lower * 1.0 + (not off_arms) * 0.2) * body_w, [], {-1: 0, 1: 0}
                         for j in order:
                             k, sd, stack = use[j], combo[j], seen[combo[j]]
                             seen[sd] += 1
                             # The lower hand of a side goes down in steps until it is clear of the upper one.
-                            for nudge in (0.0, 0.2, 0.4, 0.6) if stack else (0.0,):
-                                g = extra_geom(kinds[k], sd, c, bottom, lower, jitter[k], stack and stack + nudge)
+                            # A magnifier over the arms that point goes up in steps until it is clear of them.
+                            steps = [(nudge, 0.0) for nudge in ((0.0, 0.2, 0.4, 0.6) if stack else (0.0,))]
+                            if kinds[k] == 'magnifier' and sd == busy and not stack:
+                                steps += [(0.0, lift) for lift in (0.15, 0.3, 0.45, 0.6)]
+                            for nudge, lift in steps:
+                                g = extra_geom(kinds[k], sd, c, bottom, lower - lift, jitter[k], stack and stack + nudge)
                                 pts = g['pts']
                                 xs, ys = pts[:, 0].astype(int), pts[:, 1].astype(int)
                                 if xs.min() < 0 or ys.min() < 0 or xs.max() >= w or ys.max() >= h or keep[ys, xs].any():
@@ -736,14 +753,11 @@ def solve(args, room=(0, 0, 0, 0)):
         limbs = hands + extras
         n = len(limbs)
         ends, dirs = [g['wrist'] for g in limbs], [g['arrive'] for g in limbs]
-        # The eye looks to the side where more hands point. A hand counts for the side of the body
-        # that its target is on. For a target under or over the body, the direction of the finger
-        # decides, and a finger that points nearly straight down counts for no side. With as many
-        # hands to the left as to the right, body_a looks down when the body is above all its targets.
+        # The eye looks to the side where more hands point. With as many hands to the left as to
+        # the right, body_a looks down when the body is above all its targets.
         box_bottom = center[1] + body_h / 2
         above = all(t[1] > box_bottom and abs(t[0] - center[0]) < (t[1] - box_bottom) * 2.0 + body_w * 0.6 for t in targets)
-        looks = [int(np.sign(t[0] - center[0])) if abs(t[0] - center[0]) > body_w * 0.3
-                 else int(np.sign(g['side'])) if abs(g['side']) > 0.35 else 0 for g, t in zip(hands, targets)]
+        looks = point_sides(center, hands)
         left, right = looks.count(-1), looks.count(1)
         body = part['body_b_left' if left > right else 'body_b_right' if right > left or not above else 'body_a']
         bw, bh = body.img.width * scale, body.img.height * scale
