@@ -17,7 +17,7 @@ view, looks down) when no side has more hands and the body is above all its targ
 
 Usage:
   uv run seer_point.py --in shot.png --out shot-seer.png --target 810,178 [--target X,Y ...]
-      [--keep X0,Y0,X1,Y1 ...] [--seed N] [--body auto|CX,CY] [--body-size PX] [--extras auto|none|open,magnifier,wand]
+      [--keep X0,Y0,X1,Y1 ...] [--seed N] [--body auto|CX,CY] [--body-size PX] [--extras auto|none|open,magnifier,wand] [--charly|--andrei]
       [--pad-left PX] [--pad-right PX] [--pad-top PX] [--pad-bottom PX] [--angle DEG ...]
 """
 
@@ -83,7 +83,9 @@ class Part:
         if grow:
             # Make each black line thicker by 'grow' px on each side.
             px = np.array(self.img)
-            dark = (px[..., :3].astype(int).sum(-1) < 150) & (px[..., 3] > 128)
+            # In a photo only the pure black lines count, not the hair and the beard.
+            limit = 30 if MANIFEST[name].get('photo') else 150
+            dark = (px[..., :3].astype(int).sum(-1) < limit) & (px[..., 3] > 128)
             wide = np.asarray(Image.fromarray((dark * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * grow + 1))) > 0
             px[wide] = (0, 0, 0, 255)
             self.img = Image.fromarray(px)
@@ -385,6 +387,9 @@ def main():
     ap.add_argument('--body', default='auto', help='auto, or CX,CY of the body center')
     ap.add_argument('--body-size', type=float, help='body width in px (default: 30%% of the image height without padding, but 100 to 140 px when the image is high enough)')
     ap.add_argument('--keep', action='append', default=[], help='X0,Y0,X1,Y1 of a region the Seer must not cover (for example the text at a target)')
+    head = ap.add_mutually_exclusive_group()
+    head.add_argument('--charly', action='store_true', help='use the head of Charly in place of the pyramid')
+    head.add_argument('--andrei', action='store_true', help='use the head of Andrei in place of the pyramid')
     ap.add_argument('--seed', type=int, help='another number gives another random pose of the hands with no target')
     ap.add_argument('--extras', default='auto', help='the hands with no target: auto, none, or a list such as open,magnifier,wand')
     ap.add_argument('--pad-left', type=int, default=0)
@@ -427,7 +432,14 @@ def solve(args, room=(0, 0, 0, 0)):
     scale = body_w / BODY_REF_W
     grow = max(0, round((MIN_OUTLINE / scale - 0.75 * UNIT) / 2))
     part = {name: Part(name, grow) for name in MANIFEST if not MANIFEST[name].get('texture')}
-    body_h = part['body_a'].img.height * scale
+    # The body images: front view, looks to the left, looks to the right. Charly has no front view.
+    views = [part[v] for v in (('charly_left', 'charly_left', 'charly_right') if args.charly
+                               else ('andrei_front', 'andrei_left', 'andrei_right') if args.andrei
+                               else ('body_a', 'body_b_left', 'body_b_right'))]
+    body_h = views[0].img.height * scale
+    # The arms hang as in the art, so their proportions come from the pyramid, also for a taller body.
+    limb_h = part['body_a'].img.height * scale
+    top_width = MANIFEST[views[0].name].get('top_width', 0)  # a head is wide at the top, the pyramid is not
     arm_w = (ARM_W + 2 * grow) * scale
     point = {sd: part['hand_point_' + ('left' if sd < 0 else 'right')] for sd in (-1, 1)}
     hand_len = np.linalg.norm(point[-1].tip - point[-1].wrist) * scale
@@ -494,9 +506,9 @@ def solve(args, room=(0, 0, 0, 0)):
         jit['wand'] = (rng.uniform(-14, 4), rng.uniform(0.8, 1.2), rng.uniform(-0.12, 0.06))
 
     def on_body(pts, c, bottom, margin):
-        """True for points on the body (a triangle with its tip at the top)."""
+        """True for points on the body (a triangle with its tip at the top, or with a wide top for a head)."""
         top = bottom - body_h
-        half = body_w / 2 * np.clip((pts[:, 1] - top) / (body_h * 0.87), 0, 1) + margin
+        half = body_w / 2 * np.clip((pts[:, 1] - top) / (body_h * 0.87), top_width, 1) + margin
         return (pts[:, 1] > top - margin) & (pts[:, 1] < bottom + margin) & (np.abs(pts[:, 0] - c[0]) < half)
 
     def extra_geom(kind, sd, c, bottom, lower, jit, stack):
@@ -507,11 +519,11 @@ def solve(args, room=(0, 0, 0, 0)):
         angle = -sd * math.radians(tilt)  # fingers (or lens, or wand) up by the tilt
         if kind != 'magnifier':
             # Palm up, or wand up, beside the body, the wrist at about the height of the base (as in the art).
-            wrist = np.array([c[0] + sd * (body_w / 2 + arm_w * gap), bottom - body_h * rise + body_h * lower])
+            wrist = np.array([c[0] + sd * (body_w / 2 + arm_w * gap), bottom - limb_h * rise + limb_h * lower])
         else:
             # Beside the body and a little below its base, the lens away from the body. So it
             # stays off the way of the arms that point down.
-            wrist = np.array([c[0] + sd * body_w * gap, bottom + body_h * rise + body_h * lower])
+            wrist = np.array([c[0] + sd * body_w * gap, bottom + limb_h * rise + limb_h * lower])
         return dict(part=pt, angle=angle, anchor=pt.wrist, at=wrist, wrist=wrist, arrive=rot(angle) @ -pt.wrist_dir,
                     pts=to_image(pt, pt.cover, pt.wrist, wrist, angle), kind=kind)
 
@@ -527,7 +539,7 @@ def solve(args, room=(0, 0, 0, 0)):
     def extras_fit(c, bottom, hands):
         if not kinds:
             return [(0.0, [])]
-        origin = np.array([c[0], bottom + body_h * 0.25])
+        origin = np.array([c[0], bottom + limb_h * 0.25])
         lines = [origin + (hd['pts'].mean(0) - origin) * np.linspace(0, 1, 12)[:, None] for hd in hands]
         left = sum(t[0] < c[0] for t in targets)
         busy = int(np.sign(sum(point_sides(c, hands))))  # the side where more hands point
@@ -570,7 +582,8 @@ def solve(args, room=(0, 0, 0, 0)):
                             # A magnifier over the arms that point goes up in steps until it is clear of them.
                             steps = [(nudge, 0.0) for nudge in ((0.0, 0.2, 0.4, 0.6) if stack else (0.0,))]
                             if kinds[k] == 'magnifier' and sd == busy and not stack:
-                                steps += [(0.0, lift) for lift in (0.15, 0.3, 0.45, 0.6)]
+                                # Higher up, the arm would go behind the shoulder of a body with a head.
+                                steps += [(0.0, lift) for lift in ((0.15, 0.3) if top_width else (0.15, 0.3, 0.45, 0.6))]
                             for nudge, lift in steps:
                                 g = extra_geom(kinds[k], sd, c, bottom, lower - lift, jitter[k], stack and stack + nudge)
                                 pts = g['pts']
@@ -604,7 +617,7 @@ def solve(args, room=(0, 0, 0, 0)):
         Hard rules: nothing covers a keep region, and everything stays in the image.
         Then two costs decide: the length of the arms, and how much other UI the Seer covers.
         So the Seer goes to free space (padding) when the arms do not become much longer."""
-        below = body_h * 0.5  # room under the body where the arms drop before they swoop
+        below = limb_h * 0.5  # room under the body where the arms drop before they swoop
         ui_int = np.pad(ui.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
         keep_int = np.pad(keep.astype(float).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
         options = []
@@ -656,7 +669,7 @@ def solve(args, room=(0, 0, 0, 0)):
         # points at the body, or it is very near) costs more: how much, for each place and each hand.
         spots = np.array(centers)
         base = spots[:, 1] + body_h / 2
-        depth = base + 0.1 * body_h + arm_w * 0.3
+        depth = base + 0.1 * limb_h + arm_w * 0.3
         bend, down = arm_w * ARM_BEND[1], np.array([0.0, 1.0])
         snag = []
         for opts in options:
@@ -692,8 +705,8 @@ def solve(args, room=(0, 0, 0, 0)):
                     if swing:
                         # The arm drops under the base, goes out past the body's side, and rises to the wrist.
                         sd = 1.0 if wrist[0] >= c[0] else -1.0
-                        turn = np.array([c[0] + sd * (body_w / 2 + arm_w * 1.2), bottom + body_h * 0.1])
-                        arm = body_h * 0.1 + abs(turn[0] - root[0]) + np.linalg.norm(wrist - turn)
+                        turn = np.array([c[0] + sd * (body_w / 2 + arm_w * 1.2), bottom + limb_h * 0.1])
+                        arm = limb_h * 0.1 + abs(turn[0] - root[0]) + np.linalg.norm(wrist - turn)
                         come = wrist - turn
                     else:
                         # Arms first drop under the base: a wrist just below the base costs the way down and back.
@@ -759,7 +772,7 @@ def solve(args, room=(0, 0, 0, 0)):
         above = all(t[1] > box_bottom and abs(t[0] - center[0]) < (t[1] - box_bottom) * 2.0 + body_w * 0.6 for t in targets)
         looks = point_sides(center, hands)
         left, right = looks.count(-1), looks.count(1)
-        body = part['body_b_left' if left > right else 'body_b_right' if right > left or not above else 'body_a']
+        body = views[1 if left > right else 2 if right > left or not above else 0]
         bw, bh = body.img.width * scale, body.img.height * scale
         body_origin = np.array([center[0] - bw / 2, box_bottom - bh])
         bottom = box_bottom
@@ -796,7 +809,7 @@ def solve(args, room=(0, 0, 0, 0)):
             fore = end - d * arm_w * FOREARM
             side = 1.0 if end[0] >= root[0] else -1.0
             step = max(1.0, arm_w * 0.1)
-            out, depth = drop, bottom + 0.1 * body_h + drop + arm_w * 0.3
+            out, depth = drop, bottom + 0.1 * limb_h + drop + arm_w * 0.3
             for _ in range(12):
                 start = np.array([root[0], depth])
                 poses = [(start, down)]
@@ -842,10 +855,10 @@ def solve(args, room=(0, 0, 0, 0)):
             end, d = ends[i], dirs[i]
             down = np.array([0.0, 1.0])
             bend_end = end - d * tail
-            exit_pt = np.array([root[0], bottom + 0.1 * body_h + drop])
+            exit_pt = np.array([root[0], bottom + 0.1 * limb_h + drop])
             if i >= len(hands):
                 # The arm of a hand with no target turns close under the base, so it stays short.
-                exit_pt = np.array([root[0], bottom + 0.04 * body_h + drop * 0.6])
+                exit_pt = np.array([root[0], bottom + 0.04 * limb_h + drop * 0.6])
             side = 1.0 if bend_end[0] >= root[0] else -1.0
             out = drop
             for _ in range(12):

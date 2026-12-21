@@ -10,6 +10,14 @@ You give the script a screenshot and one or more points. The script finds a plac
 
 ![The Seer points at three lines of a checklist](examples/checklist.png)
 
+With `--charly`, Charly does the pointing:
+
+![Charly points at one cell of a table](examples/orders-charly.png)
+
+With `--andrei`, Andrei does it:
+
+![Andrei points at one cell of a table](examples/orders-andrei.png)
+
 ## Install the skill
 
 The directory `skills/seer-pointer` is an agent skill. Its `SKILL.md` tells an agent how to find the points, run the script, and check the result.
@@ -70,6 +78,8 @@ Use `--target` and `--keep` more than once for more spots.
 | `--keep X0,Y0,X1,Y1` | A region that the Seer must not cover. |
 | `--pad-left`, `--pad-right`, `--pad-top`, `--pad-bottom` `PX` | Add free space on one side of the image. |
 | `--no-expand` | Keep the size of the image. The script then adds no room for the Seer. |
+| `--charly` | Use the head of Charly in place of the pyramid. |
+| `--andrei` | Use the head of Andrei in place of the pyramid. |
 | `--seed N` | Another random pose for the hands that do not point. |
 | `--body-size PX` | Width of the body. The default is 30% of the image height, held between 100 and 140 px. |
 | `--body CX,CY` | Put the center of the body at this point. |
