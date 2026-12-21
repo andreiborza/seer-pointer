@@ -65,6 +65,7 @@ The caller is a person, or another skill or instruction that refers to this skil
 | `--pad-left`, `--pad-right`, `--pad-top`, `--pad-bottom` `PX` | Add free space on one side of the image. Targets and keep regions stay in the pixels of the input image. |
 | `--no-expand` | Keep the size of the image. The script then only prints a warning when a part of the Seer leaves the image, and it does not add room behind a hand. |
 | `--charly` | Use the head of Charly, with the eye of the Seer on the forehead, in place of the pyramid. Use it only when the caller asks for Charly. It is taller, so it needs more room, and it has no front view. |
+| `--andrei` | Use the head of Andrei, with the eye of the Seer on the forehead, in place of the pyramid. Use it only when the caller asks for Andrei. It is taller, so it needs more room. It does not go together with `--charly`. |
 | `--seed N` | Another random pose for the added hands. |
 | `--body-size PX` | Width of the body. The default is 30% of the image height (padding does not count), held between 100 and 140 px. |
 | `--body CX,CY` | Put the center of the body at this point. The default is `auto`. |

@@ -17,7 +17,7 @@ view, looks down) when no side has more hands and the body is above all its targ
 
 Usage:
   uv run seer_point.py --in shot.png --out shot-seer.png --target 810,178 [--target X,Y ...]
-      [--keep X0,Y0,X1,Y1 ...] [--seed N] [--body auto|CX,CY] [--body-size PX] [--extras auto|none|open,magnifier,wand] [--charly]
+      [--keep X0,Y0,X1,Y1 ...] [--seed N] [--body auto|CX,CY] [--body-size PX] [--extras auto|none|open,magnifier,wand] [--charly|--andrei]
       [--pad-left PX] [--pad-right PX] [--pad-top PX] [--pad-bottom PX] [--angle DEG ...]
 """
 
@@ -387,7 +387,9 @@ def main():
     ap.add_argument('--body', default='auto', help='auto, or CX,CY of the body center')
     ap.add_argument('--body-size', type=float, help='body width in px (default: 30%% of the image height without padding, but 100 to 140 px when the image is high enough)')
     ap.add_argument('--keep', action='append', default=[], help='X0,Y0,X1,Y1 of a region the Seer must not cover (for example the text at a target)')
-    ap.add_argument('--charly', action='store_true', help='use the head of Charly in place of the pyramid')
+    head = ap.add_mutually_exclusive_group()
+    head.add_argument('--charly', action='store_true', help='use the head of Charly in place of the pyramid')
+    head.add_argument('--andrei', action='store_true', help='use the head of Andrei in place of the pyramid')
     ap.add_argument('--seed', type=int, help='another number gives another random pose of the hands with no target')
     ap.add_argument('--extras', default='auto', help='the hands with no target: auto, none, or a list such as open,magnifier,wand')
     ap.add_argument('--pad-left', type=int, default=0)
@@ -431,7 +433,9 @@ def solve(args, room=(0, 0, 0, 0)):
     grow = max(0, round((MIN_OUTLINE / scale - 0.75 * UNIT) / 2))
     part = {name: Part(name, grow) for name in MANIFEST if not MANIFEST[name].get('texture')}
     # The body images: front view, looks to the left, looks to the right. Charly has no front view.
-    views = [part[v] for v in (('charly_left', 'charly_left', 'charly_right') if args.charly else ('body_a', 'body_b_left', 'body_b_right'))]
+    views = [part[v] for v in (('charly_left', 'charly_left', 'charly_right') if args.charly
+                               else ('andrei_front', 'andrei_left', 'andrei_right') if args.andrei
+                               else ('body_a', 'body_b_left', 'body_b_right'))]
     body_h = views[0].img.height * scale
     # The arms hang as in the art, so their proportions come from the pyramid, also for a taller body.
     limb_h = part['body_a'].img.height * scale
