@@ -204,5 +204,26 @@
       ],
       "arm_width": 116.0
     }
+  },
+  "charly_left": {
+    "png": "charly_left.png",
+    "size": [
+      806,
+      992
+    ],
+    "px_per_unit": 8,
+    "photo": true,
+    "top_width": 0.8
+  },
+  "charly_right": {
+    "png": "charly_right.png",
+    "size": [
+      806,
+      992
+    ],
+    "px_per_unit": 8,
+    "photo": true,
+    "top_width": 0.8,
+    "mirrored": true
   }
 }
